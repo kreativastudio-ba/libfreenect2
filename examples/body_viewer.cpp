@@ -37,6 +37,9 @@
 #include <libfreenect2/packet_pipeline.h>
 #include <libfreenect2/logger.h>
 #include <libfreenect2/body.h>
+#ifdef EXAMPLES_WITH_BODY_POSE
+#include <libfreenect2/body_pose.h>
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -107,7 +110,19 @@ struct Handoff: FrameListener
 static const unsigned char SLOT_BGR[BODY_COUNT][3] = {
   {60, 60, 255}, {60, 220, 60}, {255, 120, 40}, {40, 220, 255}, {230, 60, 230}, {255, 230, 60}};
 
-/** Depth as grey (near = bright), floor tinted blue, body pixels tinted with the slot colour, joints as white crosses. */
+static void dot(Frame &out, float x, float y, int r, unsigned char v)
+{
+  for (int dy = -r; dy <= r; ++dy)
+    for (int dx = -r; dx <= r; ++dx)
+    {
+      int px = (int)std::floor(x + 0.5f) + dx, py = (int)std::floor(y + 0.5f) + dy;
+      if (px >= 0 && px < 512 && py >= 0 && py < 424)
+        memset(out.data + (py * 512 + px) * 4, v, 3);
+    }
+}
+
+/** Depth as grey (near = bright), floor tinted blue, body pixels tinted with the slot colour, joints as white crosses,
+ * bones white (tracked) or grey (inferred), hand keypoints as dots. */
 static void overlay(const Frame &depth, const Frame &index, const BodyFrame &bodies, const BodyTracker &tracker, Frame &out)
 {
   static std::vector<CameraSpacePoint> rays; // camera-space point at 1 m depth per pixel
@@ -140,11 +155,30 @@ static void overlay(const Frame &depth, const Frame &index, const BodyFrame &bod
         for (int c = 0; c < 3; ++c)
           o[c] = (unsigned char)((o[c] * 2 + SLOT_BGR[b][c] * 3) / 5);
     }
+  static const int bones[][2] = {{3, 2}, {2, 20}, {20, 1}, {1, 0}, {20, 4}, {4, 5}, {5, 6}, {6, 7}, {7, 21}, {6, 22},
+    {20, 8}, {8, 9}, {9, 10}, {10, 11}, {11, 23}, {10, 24}, {0, 12}, {12, 13}, {13, 14}, {14, 15}, {0, 16}, {16, 17},
+    {17, 18}, {18, 19}};
   for (int b = 0; b < BODY_COUNT; ++b)
   {
     const Body &body = bodies.bodies[b];
     if (!body.isTracked)
       continue;
+    for (size_t k = 0; k < sizeof(bones) / sizeof(bones[0]); ++k)
+    {
+      const Joint &p = body.joints[bones[k][0]], &q = body.joints[bones[k][1]];
+      if (p.state == TrackingState_NotTracked || q.state == TrackingState_NotTracked)
+        continue;
+      float dx = q.depthPosition.x - p.depthPosition.x, dy = q.depthPosition.y - p.depthPosition.y;
+      int n = (int)std::max(std::fabs(dx), std::fabs(dy)) + 1;
+      bool sure = p.state == TrackingState_Tracked && q.state == TrackingState_Tracked;
+      for (int i = 0; i <= n && n < 1000; ++i)
+        dot(out, p.depthPosition.x + dx * i / n, p.depthPosition.y + dy * i / n, 0, sure ? 255 : 140);
+    }
+    const std::vector<Joint> *hands[2] = {&body.handLeftKeypoints, &body.handRightKeypoints};
+    for (int h = 0; h < 2; ++h)
+      for (size_t k = 0; k < hands[h]->size(); ++k)
+        if ((*hands[h])[k].state != TrackingState_NotTracked)
+          dot(out, (*hands[h])[k].depthPosition.x, (*hands[h])[k].depthPosition.y, 0, 255);
     for (int j = 0; j < JointType_Count; ++j)
     {
       const Joint &jt = body.joints[j];
@@ -181,7 +215,7 @@ int main(int argc, char **argv)
 {
   std::string replay_path, dump_prefix;
   size_t framemax = (size_t)-1, every = 1;
-  bool viewer_enabled = true;
+  bool viewer_enabled = true, pose = false;
   BodyTracker::Config config;
   for (int i = 1; i < argc; ++i)
   {
@@ -192,9 +226,10 @@ int main(int argc, char **argv)
     else if (arg == "-every" && i + 1 < argc) every = strtoul(argv[++i], NULL, 0);
     else if (arg == "-noviewer") viewer_enabled = false;
     else if (arg == "-nobackground") config.backgroundModel = false;
+    else if (arg == "-pose") pose = true;
     else
     {
-      std::cerr << "Usage: " << argv[0] << " [-replay <file>] [-frames <n>] [-noviewer] [-dump <prefix>] [-every <n>] [-nobackground]" << std::endl;
+      std::cerr << "Usage: " << argv[0] << " [-replay <file>] [-frames <n>] [-noviewer] [-dump <prefix>] [-every <n>] [-nobackground] [-pose]" << std::endl;
       return 1;
     }
   }
@@ -226,6 +261,18 @@ int main(int argc, char **argv)
   signal(SIGTERM, onSignal);
 
   BodyTracker tracker(dev->getIrCameraParams(), dev->getColorCameraParams(), config);
+#ifdef EXAMPLES_WITH_BODY_POSE
+  // Joints from the whole-body pose network on the IR image (body_pose.h); without -pose, the placeholder joints.
+  PoseJointEstimator *estimator = pose ? new PoseJointEstimator() : 0;
+  if (estimator)
+  {
+    std::cerr << "pose network: " << estimator->status() << std::endl;
+    tracker.setJointEstimator(estimator);
+  }
+#else
+  if (pose)
+    std::cerr << "built without the pose joint estimator" << std::endl;
+#endif
   Frame index(512, 424, 1), out(512, 424, 4);
   out.format = Frame::BGRX;
   BodyFrame bodies;
@@ -282,5 +329,8 @@ int main(int argc, char **argv)
   dev->stop();
   dev->close();
   delete dev;
+#ifdef EXAMPLES_WITH_BODY_POSE
+  delete estimator;
+#endif
   return count ? 0 : 1;
 }
