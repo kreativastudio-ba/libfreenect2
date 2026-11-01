@@ -116,6 +116,40 @@ COCO_WB = [
 COCO_WB_INDEX = list(range(23)) + list(range(91, 133))  # index of each entry above in the 133-point layout
 
 
+def _vis_parts():
+    """Joint name -> body parts that count as 'this joint is seen' when they cover its pixel."""
+    p = PART_ID
+    def side(s):
+        S = s[0].upper()
+        return {
+            'shoulder': {p[f'shoulder_{S}'], p[f'upper_arm_{S}'], p[f'torso_{S}U'], p['neck']},
+            'elbow': {p[f'elbow_{S}'], p[f'upper_arm_{S}'], p[f'forearm_{S}']},
+            'wrist': {p[f'wrist_{S}'], p[f'forearm_{S}'], p[f'hand_{S}']},
+            'hand': {p[f'hand_{S}'], p[f'wrist_{S}']},
+            'hip': {p[f'torso_{S}W'], p[f'upper_leg_{S}']},
+            'knee': {p[f'knee_{S}'], p[f'upper_leg_{S}'], p[f'lower_leg_{S}']},
+            'ankle': {p[f'ankle_{S}'], p[f'lower_leg_{S}'], p[f'foot_{S}']},
+            'foot': {p[f'foot_{S}'], p[f'ankle_{S}']}}
+    head = {p['head_LU'], p['head_RU'], p['head_LW'], p['head_RW']}
+    torso = {p['torso_LU'], p['torso_RU'], p['torso_LW'], p['torso_RW']}
+    out = {'SpineBase': {p['torso_LW'], p['torso_RW'], p['upper_leg_L'], p['upper_leg_R']}, 'SpineMid': torso,
+           'Neck': head | {p['neck'], p['torso_LU'], p['torso_RU']}, 'Head': head | {p['neck']},
+           'SpineShoulder': {p['neck'], p['torso_LU'], p['torso_RU'], p['shoulder_L'], p['shoulder_R']},
+           'nose': head, 'left_eye': head, 'right_eye': head, 'left_ear': head, 'right_ear': head}
+    for s, S in (('left', 'Left'), ('right', 'Right')):
+        d = side(s)
+        for k in ('shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle'):
+            out[k.capitalize() + S] = out[f'{s}_{k}'] = d[k]
+        out['Hand' + S] = out['HandTip' + S] = out['Thumb' + S] = d['hand']
+        out['Foot' + S] = out[f'{s}_big_toe'] = out[f'{s}_small_toe'] = out[f'{s}_heel'] = d['foot']
+        for n, _ in _HAND(S[0]):
+            out[f'{s}_hand_{n}'] = d['hand'] | (d['wrist'] if n == 'wrist' else set())
+    return out
+
+
+VIS_PARTS = _vis_parts()
+
+
 def write_png(path, a):
     """Minimal PNG encoder (Blender's Python has no PIL): uint8/uint16 grey, uint8 RGB. Sub filter."""
     a = np.ascontiguousarray(a)

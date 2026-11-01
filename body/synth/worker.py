@@ -364,9 +364,9 @@ def finish(idx, out, meta, dg, cam, exr, rng):
             ui, vi = np.rint(uv[:, 0]).astype(int), np.rint(uv[:, 1]).astype(int)
             inside = (K[:, 2] > 0.05) & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
             vis = np.zeros(len(P), np.int64)
-            for j in np.nonzero(inside)[0]:
-                own = obj[vi[j], ui[j]] == k + 1
-                vis[j] = 2 if own and K[j, 2] - z[vi[j], ui[j]] < 0.15 else 1
+            for j in np.nonzero(inside)[0]:  # seen = this person's pixel shows a part adjacent to the joint
+                own = obj[vi[j], ui[j]] == k + 1 and part[vi[j], ui[j]] in common.VIS_PARTS[table[j][0]]
+                vis[j] = 2 if own and K[j, 2] - z[vi[j], ui[j]] < 0.35 else 1
             res[key] = dict(xyz=np.round(K, 5).tolist(), uv=np.round(uv, 2).tolist(), vis=vis.tolist())
         m = obj == k + 1
         ys, xs = np.nonzero(m)

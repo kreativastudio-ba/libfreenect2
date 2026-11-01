@@ -114,10 +114,10 @@ Checks:
 
 Visibility values:
 
-* **2**: inside the image, and the pixel shows this person within 15 cm in front of the joint (the joint is not
-  hidden by something else).
-* **1**: inside the image but occluded, either by another object or person, or self-occluded (the surface is
-  more than 15 cm in front).
+* **2**: inside the image, and the joint's pixel shows this person's body part adjacent to the joint
+  (`common.VIS_PARTS`; for example HandLeft counts hand_L or wrist_L), less than 35 cm in front of the joint.
+* **1**: inside the image but occluded, by another object or person, or by the person's own limb (for example an
+  arm across the torso hides SpineMid).
 * **0**: outside the image or behind the camera.
 
 ### 25 Kinect joints
@@ -282,8 +282,8 @@ reprints this table and draws real and synthetic depth and IR side by side.
 
 These figures are for the CPU only: Ryzen 5 5600 (12 threads), 4 workers.
 
-* **Speed:** see `info.json:last_run` in the output; about 4–6 samples/s when warm, and each Blender process
-  takes ~5 s to start up.
+* **Speed:** 2000 samples in 215 s, **9.3 samples/s** (`info.json:last_run`); each Blender process needs ~5 s to
+  start up.
 * **Disk:** ≈ 440 KiB per sample. Of that, IR is ~300 KiB (its noise does not compress), noisy depth ~95 KiB, and
   clean depth, parts, person and json ~35 KiB together.
 
@@ -292,7 +292,7 @@ The Fedora Blender package has no precompiled CUDA kernels and there is no nvcc,
 the Python post-processing. An official blender.org build (portable tarball, includes CUDA/OptiX kernels) would
 move only the small render part to the GPU.
 
-**Scaling to 500k samples:** ≈ 500 000 / 5 per s ≈ 28 h on this machine and ≈ 210 GiB, or ≈ 70 GiB without the IR
+**Scaling to 500k samples:** ≈ 500 000 / 9.3 per s ≈ 15 h on this machine and ≈ 210 GiB, or ≈ 70 GiB without the IR
 and clean-depth files. Both could be made optional, or IR stored as 8-bit, if a depth-only training set is
 wanted. Workers are independent, so more machines scale linearly, using disjoint `--count` ranges with the same
 seed, or separate seeds and directories.
