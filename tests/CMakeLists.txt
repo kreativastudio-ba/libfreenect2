@@ -1,0 +1,34 @@
+# Hardware-free tests: replay a session recorded with a real Kinect (tests/data) and compare with reference statistics.
+# Regenerate a reference after an intended change in the output:
+#   bin/replay_test update tests/kinect.lf2r ../tests/data/kinect.ref cpu
+#   bin/replay_test update tests/kinect.lf2r ../tests/data/kinect_gpu.ref cudartc   (or gl)
+
+ADD_EXECUTABLE(replay_test replay_test.cpp)
+TARGET_LINK_LIBRARIES(replay_test freenect2)
+
+SET(RECORDING "${CMAKE_CURRENT_BINARY_DIR}/kinect.lf2r")
+SET(REFERENCE "${CMAKE_CURRENT_SOURCE_DIR}/data/kinect.ref")
+# The recording is checked in compressed.
+EXECUTE_PROCESS(COMMAND ${CMAKE_COMMAND} -E tar xf "${CMAKE_CURRENT_SOURCE_DIR}/data/kinect.lf2r.tar.xz"
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+ADD_TEST(NAME replay_cpu COMMAND replay_test check ${RECORDING} ${REFERENCE} cpu)
+ADD_TEST(NAME replay_roundtrip COMMAND replay_test roundtrip ${RECORDING} "${CMAKE_CURRENT_BINARY_DIR}/roundtrip.lf2r")
+SET(TESTS replay_cpu replay_roundtrip)
+
+# The GPU pipelines filter a little differently from the CPU one and share a reference; they skip where they cannot run.
+SET(GPU_REFERENCE "${CMAKE_CURRENT_SOURCE_DIR}/data/kinect_gpu.ref")
+IF(LIBFREENECT2_WITH_OPENGL_SUPPORT)
+  ADD_TEST(NAME replay_gl COMMAND replay_test check ${RECORDING} ${GPU_REFERENCE} gl)
+  LIST(APPEND TESTS replay_gl)
+ENDIF()
+IF(LIBFREENECT2_WITH_CUDA_RTC_SUPPORT)
+  ADD_TEST(NAME replay_cudartc COMMAND replay_test check ${RECORDING} ${GPU_REFERENCE} cudartc)
+  LIST(APPEND TESTS replay_cudartc)
+ENDIF()
+SET_TESTS_PROPERTIES(${TESTS} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+IF(TARGET Protonect)
+  ADD_TEST(NAME protonect_replay COMMAND Protonect -replay ${RECORDING} cpu -noviewer -frames 1)
+  SET_TESTS_PROPERTIES(protonect_replay PROPERTIES TIMEOUT 120)
+ENDIF()

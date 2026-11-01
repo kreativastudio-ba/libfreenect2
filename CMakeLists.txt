@@ -135,6 +135,7 @@ SET(SOURCES
   include/libfreenect2/color_settings.h
   include/libfreenect2/led_settings.h
   include/libfreenect2/packet_pipeline.h
+  include/libfreenect2/recording.h
   include/internal/libfreenect2/packet_processor.h
   include/libfreenect2/registration.h
   include/internal/libfreenect2/resource.h
@@ -159,6 +160,7 @@ SET(SOURCES
   src/registration.cpp
   src/logging.cpp
   src/libfreenect2.cpp
+  src/recording.cpp
 
   ${LIBFREENECT2_THREADING_SOURCE}
   ${RESOURCES_INC_FILE}
@@ -485,6 +487,17 @@ IF(BUILD_EXAMPLES)
   # Compares a depth pipeline with the CPU one on captured packets.
   ADD_EXECUTABLE(depth_compare tools/depth_compare.cpp)
   TARGET_LINK_LIBRARIES(depth_compare freenect2)
+  # Records a session for Freenect2Replay::openRecording().
+  ADD_EXECUTABLE(kinect_record tools/kinect_record.cpp)
+  TARGET_LINK_LIBRARIES(kinect_record freenect2)
+ENDIF()
+
+OPTION(BUILD_TESTING "Build the tests (ctest), which replay a recording and need no Kinect" ON)
+SET(HAVE_Tests disabled)
+IF(BUILD_TESTING)
+  SET(HAVE_Tests yes)
+  ENABLE_TESTING()
+  ADD_SUBDIRECTORY(${MY_DIR}/tests)
 ENDIF()
 
 SET(HAVE_OpenNI2 disabled)
