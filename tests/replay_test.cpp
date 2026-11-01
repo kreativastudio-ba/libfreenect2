@@ -30,8 +30,11 @@
  *         Replays through the pipeline, runs registration, and compares statistics of every image with the reference.
  *     replay_test update <recording> <reference> [pipeline=cpu]
  *         Writes the reference.
- *     replay_test roundtrip <recording> <scratch file>
- *         Records the replay with RecordPacketPipeline and checks the copy has the same packets.
+ *     replay_test roundtrip <recording> <scratch file> [ondemand]
+ *         Records the replay with RecordPacketPipeline and checks the copy has the same packets. ondemand: through a
+ *         pipeline made without a file, with startRecording(device, path) and stopRecording().
+ *     replay_test seek <recording> [pipeline=cpu]
+ *         Decodes every packet with RecordingReader in file order, then backwards, and checks each frame is identical.
  *
  * Exit code 77 (skipped) when the pipeline is not built or cannot run here.
  */
@@ -341,12 +344,12 @@ static int update(const char *path, const char *ref_path, const std::string &pip
   return ref.good() ? 0 : 1;
 }
 
-static int roundtrip(const char *path, const char *copy_path)
+static int roundtrip(const char *path, const char *copy_path, bool on_demand)
 {
   std::vector<Chunk> original, copy;
   if (!readChunks(path, original))
     return 1;
-  RecordPacketPipeline *recorder = new RecordPacketPipeline(copy_path, new DumpPacketPipeline());
+  RecordPacketPipeline *recorder = new RecordPacketPipeline(on_demand ? "" : copy_path, new DumpPacketPipeline());
   Freenect2Replay replay;
   Freenect2Device *dev = replay.openRecording(path, recorder, false);
   Collector c;
@@ -354,8 +357,22 @@ static int roundtrip(const char *path, const char *copy_path)
     return 1;
   dev->setColorFrameListener(&c);
   dev->setIrAndDepthFrameListener(&c);
-  if (!recorder->startRecording(dev) || !dev->start() || !c.wait(count(original, "DPTH"), count(original, "JPEG")))
+  if (on_demand)
+  {
+    // the replay device has its parameters before start(); a live one needs start() first
+    if (recorder->isRecording() || !recorder->startRecording(dev, copy_path) || !recorder->isRecording())
+      return 1;
+  }
+  else if (!recorder->startRecording(dev))
     return 1;
+  if (!dev->start() || !c.wait(count(original, "DPTH"), count(original, "JPEG")))
+    return 1;
+  if (on_demand)
+  {
+    recorder->stopRecording(); // closes the copy
+    if (recorder->isRecording())
+      return 1;
+  }
   dev->close();
   delete dev; // closes the copy
 
@@ -379,6 +396,94 @@ static int roundtrip(const char *path, const char *copy_path)
   return 0;
 }
 
+// FNV-1a of a frame's pixels.
+static uint64_t hash(const Frame *f)
+{
+  size_t n = f->format == Frame::Raw ? f->bytes_per_pixel : f->width * f->height * f->bytes_per_pixel;
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i)
+    h = (h ^ f->data[i]) * 1099511628211ull;
+  return h;
+}
+
+// Hashes of the frames of the packet being decoded.
+struct Hasher: FrameListener
+{
+  std::map<Frame::Type, uint64_t> got;
+  std::map<Frame::Type, uint32_t> timestamp;
+  virtual bool onNewFrame(Frame::Type type, Frame *f)
+  {
+    got[type] = hash(f);
+    timestamp[type] = f->timestamp;
+    return false;
+  }
+};
+
+static int seek(const char *path, const std::string &pipeline_name)
+{
+  std::vector<Chunk> chunks;
+  if (!readChunks(path, chunks))
+    return 1;
+  PacketPipeline *pipeline = createPipeline(pipeline_name);
+  if (!pipeline || !pipeline->getDepthPacketProcessor()->good())
+  {
+    std::cerr << pipeline_name << " pipeline is not available, skipping" << std::endl;
+    delete pipeline;
+    return SKIP;
+  }
+  RecordingReader reader(pipeline);
+  Hasher h;
+  reader.setColorFrameListener(&h);
+  reader.setIrAndDepthFrameListener(&h);
+  size_t n = count(chunks, "DPTH") + count(chunks, "JPEG");
+  if (!reader.open(path) || reader.size() != n || reader.getSerialNumber().empty())
+  {
+    std::cerr << "index has " << reader.size() << " packets, the file " << n << std::endl;
+    return 1;
+  }
+  // the index matches the chunks, packet headers included
+  for (size_t i = 0, k = 1; i < n; ++i, ++k)
+  {
+    while (chunks[k].type != "DPTH" && chunks[k].type != "JPEG")
+      ++k;
+    const RecordingReader::Packet &p = reader.packet(i);
+    uint64_t time;
+    uint32_t timestamp;
+    memcpy(&time, &chunks[k].payload[0], 8);
+    memcpy(&timestamp, &chunks[k].payload[12], 4);
+    if ((p.type == RecordingReader::Depth) != (chunks[k].type == "DPTH") || p.time != time || p.timestamp != timestamp)
+    {
+      std::cerr << "packet " << i << " differs from chunk " << k << std::endl;
+      return 1;
+    }
+  }
+  std::vector<std::map<Frame::Type, uint64_t> > first(n);
+  for (size_t i = 0; i < n; ++i)
+  {
+    h.got.clear();
+    Frame::Type type = reader.packet(i).type == RecordingReader::Depth ? Frame::Depth : Frame::Color;
+    if (!reader.decode(i) || !h.got.count(type) || h.timestamp[type] != reader.packet(i).timestamp)
+    {
+      std::cerr << "packet " << i << " did not decode" << std::endl;
+      return 1;
+    }
+    first[i] = h.got;
+  }
+  for (size_t i = n; i-- > 0;)
+  {
+    h.got.clear();
+    if (!reader.decode(i) || h.got != first[i])
+    {
+      std::cerr << "packet " << i << " decodes differently after a seek" << std::endl;
+      return 1;
+    }
+  }
+  if (reader.decode(n))
+    return 1;
+  std::cout << pipeline_name << ": " << n << " packets decode the same in any order" << std::endl;
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   setGlobalLogger(createConsoleLogger(Logger::Warning));
@@ -388,9 +493,12 @@ int main(int argc, char **argv)
   if (mode == "update")
     return update(argv[2], argv[3], argc > 4 ? argv[4] : "cpu");
   if (mode == "roundtrip")
-    return roundtrip(argv[2], argv[3]);
+    return roundtrip(argv[2], argv[3], argc > 4 && std::string(argv[4]) == "ondemand");
+  if (argc > 2 && std::string(argv[1]) == "seek")
+    return seek(argv[2], argc > 3 ? argv[3] : "cpu");
   std::cerr << "Usage: " << argv[0] << " check <recording> <reference> [pipeline=cpu] [tolerance=0.01]\n"
             << "       " << argv[0] << " update <recording> <reference> [pipeline=cpu]\n"
-            << "       " << argv[0] << " roundtrip <recording> <scratch file>" << std::endl;
+            << "       " << argv[0] << " roundtrip <recording> <scratch file> [ondemand]\n"
+            << "       " << argv[0] << " seek <recording> [pipeline=cpu]" << std::endl;
   return 2;
 }

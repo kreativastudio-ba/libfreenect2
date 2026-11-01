@@ -44,6 +44,10 @@
  *   uint8 data[size - 16] (10 sub-images of 512x424 11-bit values, as assembled by the depth stream parser).
  * - `JPEG`, a colour packet: uint64 time; uint32 sequence; uint32 timestamp; float exposure, gain, gamma;
  *   uint8 jpeg[size - 28].
+ *
+ * `time` is the host's steady clock when the packet reached the pipeline, relative to startRecording(). `timestamp`
+ * is the device's clock (colour and depth share it; one tick is 0.125 ms). Packets the pipeline dropped while busy are
+ * not recorded. A file cut short (the app was killed) is still readable up to its last complete chunk.
  */
 
 #ifndef LIBFREENECT2_RECORDING_H_
@@ -51,6 +55,7 @@
 
 #include <libfreenect2/libfreenect2.hpp>
 #include <string>
+#include <stdint.h>
 
 namespace libfreenect2
 {
@@ -66,11 +71,17 @@ class RecordPacketPipelineImpl;
  *     rec->startRecording(dev);  // packets are written from here on
  *     ...
  *     dev->stop(); dev->close(); delete dev;  // closes the file
+ *
+ * The file is written on a thread of its own: when the disk stalls, up to 256 MB of packets wait in memory, so
+ * decoding (and the live picture) goes on; beyond that, recording waits for the disk.
+ *
+ * To record on demand while the device keeps streaming, make the pipeline with an empty path and call
+ * startRecording(device, path) and stopRecording() as often as needed; each start writes a new file.
  */
 class LIBFREENECT2_API RecordPacketPipeline : public PacketPipeline
 {
 public:
-  /** @param path File to create.
+  /** @param path File to create, or "" to create none until startRecording(device, path).
    * @param pipeline Pipeline that decodes the packets for the frame listeners; it is freed with this one.
    * 0 means the default pipeline. Pass a DumpPacketPipeline to record without decoding.
    */
@@ -85,6 +96,17 @@ public:
    */
   bool startRecording(Freenect2Device *device, size_t max_depth_packets = 0, size_t max_color_packets = 0);
 
+  /** Starts recording into a new file, closing the one being written (if any). Call after device->start().
+   * @return false if the file cannot be created.
+   */
+  bool startRecording(Freenect2Device *device, const std::string &path);
+
+  /** Stops recording and closes the file; the device and decoding go on. */
+  void stopRecording();
+
+  /** True from a successful startRecording() until stopRecording(), or until a write failed (disk full). */
+  bool isRecording() const;
+
   virtual PacketParser *getRgbPacketParser() const;
   virtual PacketParser *getIrPacketParser() const;
   virtual RgbPacketProcessor *getRgbPacketProcessor() const;
@@ -95,6 +117,76 @@ private:
 
   RecordPacketPipeline(const RecordPacketPipeline&);
   RecordPacketPipeline& operator=(const RecordPacketPipeline&);
+};
+
+class RecordingReaderImpl;
+
+/** Random access to a recording: an index of its packets, and decoding of any one of them.
+ *
+ * For editing and frame-exact offline rendering, where Freenect2Replay::openRecording() (which plays from the start)
+ * does not fit. decode() runs the packet through the pipeline on the calling thread; the frame reaches the listener
+ * before decode() returns. The pipelines keep no state from one packet to the next, so a packet decodes to the same
+ * frame whatever was decoded before it: seeking is decoding another packet.
+ *
+ *     RecordingReader reader(new CudaRtcPacketPipeline());
+ *     if (!reader.open("session.lf2r")) ...;          // reads the chunk headers, not the packets
+ *     reader.setColorFrameListener(&listener);
+ *     reader.setIrAndDepthFrameListener(&listener);
+ *     for (size_t i = reader.size(); i-- > 0;)        // any order
+ *       reader.decode(i);
+ *
+ * Not thread-safe: one call at a time. With the OpenGL pipeline, decode() leaves its context current on the
+ * calling thread.
+ */
+class LIBFREENECT2_API RecordingReader
+{
+public:
+  enum PacketType { Color, Depth };
+
+  /** One packet of the recording, in file order (the order the pipeline received them). */
+  struct Packet
+  {
+    PacketType type;
+    uint64_t time;      ///< Microseconds since the recording started (host clock).
+    uint32_t sequence;  ///< Device sequence number.
+    uint32_t timestamp; ///< Device clock, 0.125 ms per tick, shared by colour and depth.
+    float exposure, gain, gamma; ///< Colour only: the camera's settings for this image.
+  };
+
+  /** @param pipeline Decodes the packets; freed with the reader. 0 means the default pipeline. */
+  explicit RecordingReader(const PacketPipeline *pipeline = 0);
+  ~RecordingReader();
+
+  /** Reads the device information and indexes the packets. Loads the depth tables into the pipeline.
+   * @return false if the file is not a readable recording.
+   */
+  bool open(const std::string &path);
+
+  /** Number of packets (0 before open()). */
+  size_t size() const;
+  /** Packet i, 0 <= i < size(). */
+  const Packet &packet(size_t i) const;
+
+  std::string getSerialNumber() const;
+  std::string getFirmwareVersion() const;
+  Freenect2Device::IrCameraParams getIrCameraParams() const;
+  Freenect2Device::ColorCameraParams getColorCameraParams() const;
+
+  /** Gets the colour frames (Frame::Color). */
+  void setColorFrameListener(FrameListener *listener);
+  /** Gets the frames of depth packets (Frame::Ir and Frame::Depth). */
+  void setIrAndDepthFrameListener(FrameListener *listener);
+
+  /** Reads packet i and decodes it; its frames go to the listener before this returns.
+   * @return false if i is out of range, the packet cannot be read, or the pipeline has no processor for it.
+   */
+  bool decode(size_t i);
+
+private:
+  RecordingReaderImpl *impl_;
+
+  RecordingReader(const RecordingReader&);
+  RecordingReader& operator=(const RecordingReader&);
 };
 
 } /* namespace libfreenect2 */
