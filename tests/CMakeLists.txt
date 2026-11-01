@@ -33,6 +33,15 @@ IF(TARGET Protonect)
   SET_TESTS_PROPERTIES(protonect_replay PROPERTIES TIMEOUT 120)
 ENDIF()
 
+# Body tracking: a ray-cast synthetic scene with known answers, and a deterministic run over the recording.
+IF(TARGET freenect2_body)
+  ADD_EXECUTABLE(body_test body_test.cpp)
+  TARGET_LINK_LIBRARIES(body_test freenect2_body)
+  ADD_TEST(NAME body_synthetic COMMAND body_test synthetic)
+  ADD_TEST(NAME body_replay COMMAND body_test replay ${RECORDING})
+  SET_TESTS_PROPERTIES(body_synthetic body_replay PROPERTIES TIMEOUT 300)
+ENDIF()
+
 # The skeleton stage of the pose joint estimator (no network needed).
 IF(TARGET freenect2_body AND HAVE_BodyPose)
   ADD_EXECUTABLE(body_pose_test body_pose_test.cpp ${MY_DIR}/src/body/pose_skeleton.cpp)

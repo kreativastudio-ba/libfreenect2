@@ -86,6 +86,13 @@ TARGET_LINK_LIBRARIES(Protonect
   ${Protonect_LIBRARIES}
 )
 
+# Body index viewer, needs the in-tree freenect2_body library (BUILD_BODY).
+IF(TARGET freenect2_body)
+  LIST(REMOVE_ITEM Protonect_src Protonect.cpp)
+  ADD_EXECUTABLE(body_viewer body_viewer.cpp ${Protonect_src})
+  TARGET_LINK_LIBRARIES(body_viewer freenect2_body ${Protonect_LIBRARIES})
+ENDIF()
+
 IF(WIN32)
   INSTALL(TARGETS Protonect DESTINATION bin)
   LIST(REMOVE_DUPLICATES Protonect_DLLS)
