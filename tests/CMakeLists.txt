@@ -32,3 +32,23 @@ IF(TARGET Protonect)
   ADD_TEST(NAME protonect_replay COMMAND Protonect -replay ${RECORDING} cpu -noviewer -frames 1)
   SET_TESTS_PROPERTIES(protonect_replay PROPERTIES TIMEOUT 120)
 ENDIF()
+
+# Regression tests for fixes in internal code (no device, no recording). They compile the sources they test
+# directly, since internal classes are not exported from the library.
+SET(INTERNAL_INCLUDES ${MY_DIR}/include ${MY_DIR}/include/internal ${PROJECT_BINARY_DIR} ${MY_DIR}/src/tinythread)
+# AsyncPacketProcessor used to lose a wake-up (no frames, stop() hangs) and could hang in its destructor.
+ADD_EXECUTABLE(async_stress_test async_stress_test.cpp ${MY_DIR}/src/allocator.cpp ${LIBFREENECT2_THREADING_SOURCE})
+TARGET_INCLUDE_DIRECTORIES(async_stress_test PRIVATE ${INTERNAL_INCLUDES})
+TARGET_LINK_LIBRARIES(async_stress_test ${LIBFREENECT2_THREADING_LIBRARIES})
+ADD_TEST(NAME async_no_lost_packets COMMAND async_stress_test parser 200000)
+ADD_TEST(NAME async_shutdown COMMAND async_stress_test shutdown 20000)
+# DepthPacketStreamParser wrote past its buffer for a subsequence number >= 10 (undefined shift from 32).
+ADD_EXECUTABLE(depth_parser_test depth_parser_test.cpp ${MY_DIR}/src/depth_packet_stream_parser.cpp
+  ${MY_DIR}/src/allocator.cpp ${MY_DIR}/src/logging.cpp ${LIBFREENECT2_THREADING_SOURCE})
+TARGET_INCLUDE_DIRECTORIES(depth_parser_test PRIVATE ${INTERNAL_INCLUDES})
+# logging.cpp times with glfwGetTime when OpenGL support is built
+TARGET_LINK_LIBRARIES(depth_parser_test ${LIBFREENECT2_THREADING_LIBRARIES} ${GLFW3_LIBRARIES})
+FOREACH(SUB 9 10 40 4294967295)
+  ADD_TEST(NAME depth_parser_subsequence_${SUB} COMMAND depth_parser_test ${SUB})
+ENDFOREACH()
+SET_TESTS_PROPERTIES(async_no_lost_packets async_shutdown PROPERTIES TIMEOUT 120)
