@@ -427,6 +427,7 @@ Skeleton::Skeleton(): scale_(1), extra_(KP_COUNT - KP_FACE)
   }
   for (int j = 0; j < JointType_Count; ++j)
     lastZ_[j] = 0;
+  up_[0] = up_[1] = up_[2] = 0;
 }
 
 float Skeleton::boneLength(int bone) const { return length_[bone]; }
@@ -487,9 +488,14 @@ void Skeleton::update(const Keypoint *kp, float fallbackZ, float dt, bool filter
   if (len(right) < 0.05f)
     right = v3(1, 0, 0);
   right = right * (1 / len(right));
-  if (std::min(hip[0].conf, hip[1].conf) < INFERRED_CONF || len(up) < 0.1f)
-    up = v3(0, 1, 0);
+  // Hidden hips (sitting at a desk) give no spine direction: blend towards the camera's up by their confidence, and
+  // smooth over time, so the offsets below do not shake the torso.
+  float w = std::min(1.0f, std::max(0.0f, (std::min(hip[0].conf, hip[1].conf) - 0.1f) / 0.3f));
+  up = (len(up) > 0.1f ? up * (w / len(up)) : v3(0, 0, 0)) + v3(0, 1, 0) * (1 - w);
+  if (up_[1] != 0)
+    up = v3(up_[0], up_[1], up_[2]) * 0.8f + up * (0.2f / len(up));
   up = orthoX(up, right, v3(0, 1, 0));
+  up_[0] = up.x, up_[1] = up.y, up_[2] = up.z;
   V3 back = cross(right, up);
   sh[0].p = sh[0].p - right * 0.02f;
   sh[1].p = sh[1].p + right * 0.02f;

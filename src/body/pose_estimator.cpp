@@ -220,11 +220,18 @@ public:
     bool cuda = config.cuda && !(ep && std::string(ep) == "cpu");
     // The CUDA provider needs cudart, cuBLAS and cuDNN. Loaded here by absolute path, they satisfy the provider's
     // dependencies by soname without LD_LIBRARY_PATH (cuDNN finds its sub-libraries next to itself).
+    // cudaLibs may list several folders separated by ':' (pip's nvidia-* packages have one each).
     if (cuda && !cudaLibs.empty())
     {
       const char *libs[] = {"libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9"};
       for (int i = 0; i < 4; ++i)
-        dlopen((cudaLibs + "/" + libs[i]).c_str(), RTLD_NOW | RTLD_GLOBAL);
+        for (size_t start = 0; start <= cudaLibs.size();)
+        {
+          size_t end = std::min(cudaLibs.find(':', start), cudaLibs.size());
+          if (dlopen((cudaLibs.substr(start, end - start) + "/" + libs[i]).c_str(), RTLD_NOW | RTLD_GLOBAL))
+            break;
+          start = end + 1;
+        }
     }
     void *lib = dlopen(ort.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!lib)

@@ -96,6 +96,7 @@ private:
   std::vector<OneEuro> extra_;
   std::deque<int> handHistory_[2];
   float lastZ_[JointType_Count];
+  float up_[3];                            // smoothed spine direction (0 = none yet)
 
   void addSample(int bone, float len);
   void updateLengths();

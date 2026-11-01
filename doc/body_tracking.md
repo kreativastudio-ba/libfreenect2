@@ -4,8 +4,9 @@ Skeleton tracking on the Kinect v2 depth stream, in the spirit of the Kinect for
 six bodies, 25 joints, a body index image and the floor plane. Library `freenect2_body` (CMake option `BUILD_BODY`,
 on by default), header `include/libfreenect2/body.h`. It depends only on `freenect2` and the C++ standard library.
 
-Status: **phase 1**. The body index (person segmentation), floor plane, body slots and tracking IDs work. Joints are
-placeholders (Head and SpineBase only, `Inferred`) until a joint estimator is plugged in.
+Status: the body index (person segmentation), floor plane, body slots and tracking IDs work. Joints come from
+`PoseJointEstimator` (`include/libfreenect2/body_pose.h`, see [Joint estimator](#joint-estimator-posejointestimator));
+without it, placeholders (Head and SpineBase only, `Inferred`).
 
 ## How Microsoft does it
 
@@ -28,10 +29,10 @@ works on depth alone:
 | Phase | What | Status |
 |---|---|---|
 | 1 | API, module, body index (segmentation), floor plane, slots and IDs, viewer, tests | done |
-| 2 | Joint estimator. Decided: a whole-body 2-D pose model (RTMW, 133 keypoints) on the IR image (and colour when it is bright), lifted to 3-D with the depth, instead of the decision forest. Built on branch `body-joints` against `BodyJointEstimator`. | in progress (other branch) |
+| 2 | Joint estimator: a whole-body 2-D pose model (RTMW, 133 keypoints) on the IR image (and colour when it is bright), lifted to 3-D with the depth, instead of the decision forest. `PoseJointEstimator`. | done |
 | 2b | Synthetic data (Blender): depth + body index + joints + part labels with the Kinect geometry, for evaluation and fine-tuning (and a forest, if we ever want the depth-only route) | in progress (other agent) |
-| 3 | Skeleton fitting (bone lengths per tracked body, joint limits), temporal filtering (per-joint, confidence-weighted), joint orientations, lean | next, in this module |
-| 4 | Hand states from the hand keypoints (21 per hand) and the hand's depth blob | later |
+| 3 | Skeleton fitting (bone lengths per tracked body), temporal filtering (per joint, by state), joint orientations; in `PoseJointEstimator`. Joint limits and lean are not done. | done, except lean and limits |
+| 4 | Hand states from the hand keypoints (21 per hand) | done (from the keypoints only) |
 | 5 | CUDA (runtime compiled, NVRTC like `src/cuda_rtc_depth_packet_processor.cpp`) for the per-pixel stages if the CPU cost matters | optional |
 
 ## API
@@ -143,14 +144,121 @@ association 15 %, point cloud 15 %, background 5 %; the floor RANSAC runs every 
 
 ## Tools and tests
 
-- `body_viewer [-replay <file>] [-frames n] [-noviewer] [-dump <prefix>] [-every n] [-nobackground]`: body index
-  coloured per slot over the depth image (floor tinted blue, joints as crosses), live or from a recording (every frame,
-  in order). `-dump` writes PPM images. Prints the bodies and the time per frame.
+- `body_viewer [-replay <file>] [-frames n] [-noviewer] [-dump <prefix>] [-every n] [-nobackground] [-pose]`: body
+  index coloured per slot over the depth image (floor tinted blue, joints as crosses, bones and hand keypoints with
+  `-pose`), live or from a recording (every frame, in order). `-pose` uses `PoseJointEstimator` on the IR image.
+  `-dump` writes PPM images. Prints the bodies and the time per frame.
+- `kinect_skeleton <recording> <skeleton.json> [-source ir|color|fused|auto] [-unmirror] [-hands] [-face] [-nofilter]
+  [-overlay <dir> [every]]`: tracks a recording frame by frame and writes `skeleton.json` in the Windows recorder's
+  format (kinect-resolve `KinectRecorder.cs`, `WriteSkeleton`): 25 joints `[x, y, z, px, py, tracking]` with colour
+  pixels, hand states; `-hands` / `-face` add `handLeft21`, `handRight21`, `face68`. `-overlay` writes PPMs of the IR
+  image (true view) with the skeletons. Prints timings.
 - Record test sessions with `kinect_record <file> [seconds] [depth packets] [colour packets]`; recordings are about
   3 MB per depth frame, so keep them out of git.
 - `ctest`: `body_synthetic` (the scene above, run twice: results must be identical) and `body_replay` (the tracker
   over `tests/data/kinect.lf2r.tar.xz`, twice, deterministic, no crash). `BODY_TEST_DUMP=<prefix> body_test synthetic`
   writes images of the synthetic run.
+
+## Joint estimator (PoseJointEstimator)
+
+```cpp
+#include <libfreenect2/body_pose.h>
+PoseJointEstimator pose;                // loads ONNX Runtime and the model; pose.ready(), pose.status()
+tracker.setJointEstimator(&pose);
+tracker.process(depth, bodies, &bodyIndex, ir, color /* only for Source_Color / Fused / Auto */);
+```
+
+Per frame, for every tracked body:
+
+1. **Crop.** The body's box (grown to last frame's keypoints, for an arm the segmentation missed) padded 1.25x to the
+   network's 3:4 aspect. The crop is taken from the **true (un-mirrored) view**: the model was trained on photos, and
+   only then are its left and right the person's anatomical left and right.
+2. **IR tone mapping.** `log(1 + IR)`, stretched between the 1st and 99.5th percentile of this body's pixels, grey
+   copied to three channels. Near and far people (IR falls with distance squared) both look like an evenly lit
+   photo. Colour crops (optional) are sampled from the 1920x1080 image through an affine map from depth pixels fitted
+   to this body's pixels with the registration; keypoints are then moved to the depth pixel whose colour pixel the
+   network saw (parallax).
+3. **Network.** RTMW (MMPose) whole-body, 256x192, 133 COCO-WholeBody keypoints, all crops in one batch on the GPU.
+   SimCC decoding with sub-bin refinement; confidence = the smaller of the two peaks.
+4. **3-D.** Median depth of the body's own pixels around each keypoint (7x7, 3x3 for hands and face); a keypoint
+   mostly off the body index (a hand the segmentation missed) takes the median of whatever is seen there, trusted
+   less. Joints: SpineShoulder, SpineMid, SpineBase, Neck interpolated (ratios and the surface-to-joint-centre offsets
+   of hips, shoulders and head measured on the synthetic ground truth); Hand = palm centre, HandTip = middle fingertip,
+   Thumb = thumb tip, Foot = between big and small toe.
+5. **Skeleton fit.** Bone lengths learned per person (median of well-seen measurements; prior: an adult scaled by the
+   torso). Each limb chain (elbow, wrist, hand; knee, ankle, foot) gets its depths along the keypoint rays from a small
+   damped Gauss-Newton problem: sure joints near their measured depth, every joint not in front of the surface seen at
+   its pixel (an occluded joint is behind its occluder), bones near their lengths, joints near last frame.
+6. **States.** Tracked: confidence >= 0.5 and its own depth; Inferred: >= 0.2, or depth from the fit, or outside the
+   image; NotTracked below (positions are still filled).
+7. **Filtering.** One-Euro per joint (Tracked: min cutoff 1.5 Hz, beta 2; others 0.7 Hz, beta 1); hand and face
+   keypoints too. `Config::filter = false` for raw output. The tracker does not filter again.
+8. **Orientations** as in the SDK: per joint, Y along the bone to its child, absolute, leaves (Head, HandTip, Thumb,
+   Foot) zero; X across the body for the spine, carried down the limbs with minimal twist, from the thumb for wrists
+   and hands. An upright person facing the sensor has identity quaternions along the spine.
+9. **Hand states** from the 21 hand keypoints: a finger is extended when its tip is more than 1.15x farther from the
+   wrist than its middle joint. Open: 3+ fingers; Lasso: index out, ring and pinky in (pointing counts); Closed: none
+   (or one other than the index); else Unknown; majority of the last 5 frames.
+
+**Model and licences.** RTMW-m 256x192 (`rtmw-dw-l-m`, COCO-WholeBody AP 58.2) by default, RTMW-l 256x192
+(`rtmw-dw-x-l`, AP 66.0) with `-DBODY_POSE_MODEL_SIZE=l`, both ONNX exports from download.openmmlab.com, pinned by
+SHA256 in `src/body/pose.cmake`. MMPose (code and released weights) is Apache-2.0. The training data ("Cocktail14":
+COCO-WholeBody, UBody, Halpe, AI Challenger, CrowdPose, MPII, PoseTrack18, Human-Art, WFLW, 300W, COFW, LaPa,
+InterHand2.6M, sub-JHMDB) includes sets licensed for research only; whether that limits commercial use of the
+weights is not settled. ONNX Runtime 1.31.1 is MIT. Nothing is committed: the build downloads the three ONNX Runtime
+C API headers (always, to compile), the model and the ONNX Runtime GPU build (unless `-DBODY_POSE_DOWNLOAD=OFF` or
+`-DBODY_POSE_ORT=<libonnxruntime.so>`).
+
+**Loading.** ONNX Runtime is `dlopen`ed by `PoseJointEstimator` (in-process, `RTLD_LOCAL`), so neither libfreenect2
+nor `freenect2_body` links it. In-process rather than a helper process: no copy of six 256x192 crops and their outputs
+per frame through a pipe, no extra executable to install and find, and errors stay ordinary return values. A host that
+cannot have ONNX Runtime's C++ runtime in its process (Resolve plugins, whose libstdc++ and allocator clashed with it
+in Bleed's Pose Rig) should run the tracker in a helper of its own, as kinect-recorder does with its segmentation.
+Paths, first found wins:
+
+- ONNX Runtime: `$LIBFREENECT2_ONNXRUNTIME`, `Config::onnxruntime`, the installed copy
+  (`<prefix>/lib/libfreenect2/onnxruntime/`), the build's copy or `BODY_POSE_ORT`.
+- Model: `$LIBFREENECT2_POSE_MODEL`, `Config::model`, `<prefix>/share/libfreenect2/body/`, the build's copy. A
+  `-fp16.onnx` file next to it is used on the GPU (made at configure time when the Python found, or
+  `BODY_POSE_PYTHON`, has `onnx` and `onnxconverter_common`; `tools/body_pose_fp16.py`). FP16 is about twice as fast.
+- CUDA libraries (cudart 12, cuBLAS 12, cuDNN 9) are loaded by absolute path from `$LIBFREENECT2_CUDA_LIBS`,
+  `Config::cudaLibs` or `/opt/resolve/libs` (DaVinci Resolve ships them), so the CUDA provider finds them by soname
+  without `LD_LIBRARY_PATH`. **Without Resolve:** install NVIDIA's CUDA 12 runtime, cuBLAS 12 and cuDNN 9 (distribution
+  packages, or `pip install --user nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cudnn-cu12` and set
+  `LIBFREENECT2_CUDA_LIBS` to their `lib` folders separated by `:`, or put them on `LD_LIBRARY_PATH`). The CUDA provider
+  also lists cuRAND, which it does not use; the build removes that entry with `patchelf` when it can.
+- `$LIBFREENECT2_POSE_EP=cpu` forces the CPU provider (tens of milliseconds per person: for testing, not for live use).
+
+On the GPU there is one ONNX Runtime session per batch size (1, 2, 4, 6, and 12 for two sources) and batches are
+padded up: the CUDA provider plans its convolutions again whenever the input shape changes, which took 0.5 s every
+time the number of people changed. All sessions are planned at start-up (a few seconds), about 0.7 GB of GPU memory.
+
+**Accuracy** on the synthetic set (body/synth, seed 1, held-out samples 1000-1999: 1202 people, 1-3 per frame,
+standing, walking, sitting, behind desks; depth with the sensor noise model; single frames, so no filtering and
+default bone lengths), RTMW-m, ground-truth body index:
+
+| | mean | median | < 10 cm |
+|---|---|---|---|
+| visible joints (25 joints) | 78 mm | 43 mm | 82 % |
+| joints reported Tracked | 51 mm | 36 mm | 91 % |
+| occluded joints | 287 mm | 178 mm | 32 % |
+| hand keypoints (visible) | 62 mm | 30 mm | |
+
+Visible, median: wrists 23-25 mm, shoulders 31-32, head 43, elbows 44-46, knees 63-66, SpineMid 73 (the worst
+torso joint). RTMW-l: 75 / 41 mm. 2-D error of visible joints: median 3.7 px. Hand states (visible hands): open
+85 % Open, fist 75 % Closed, pointing 31 % Lasso (hands are 10-20 pixels at 2-3 m; the curled fingers are often not
+seen as curled). Joints the network cannot see (legs under a desk) are guesses and are mostly reported Inferred or
+NotTracked; their errors are large.
+
+**IR or colour.** On real recordings at a desk (lamp-lit room, the user 0.6-1 m away) IR and colour find the same
+2-D joints where both see them; the frame-to-frame jitter of raw (unfiltered) 3-D joints was lower with IR on one
+recording (neck 2.2 vs 4.5 mm, shoulders 2.4-5.1 vs 6.0-11.8 mm) and similar on the other. Colour fails where the
+registration has no depth (hands nearer than 0.5 m) and in the dark; fusing both by confidence switched between the
+sources and jittered more than either. IR is the default; colour and fusion are options.
+
+**Speed** (RTX 3060, FP16, Release; the machine was shared with other jobs): RTMW-m, 1 person 3.8 ms, 6 people
+9.5-9.8 ms (crops 0.8 ms, network 7-8 ms, skeleton 0.6 ms), on top of the segmentation. RTMW-l: 4.6 ms and 13.4 ms.
+On real IR, RTMW-l's raw joints jitter 2-3x less on the upper body; for up to three people it fits in 10 ms.
 
 ## Synthetic data for later phases
 
@@ -195,8 +303,8 @@ the body's sagittal plane.
 
 ## Limitations
 
-- Joints are placeholders (Head = top of the body, SpineBase = centroid, both `Inferred`); no orientations, lean,
-  hand states or temporal filtering yet.
+- Without `PoseJointEstimator`, joints are placeholders (Head = top of the body, SpineBase = centroid, both
+  `Inferred`). Lean is not estimated.
 - Furniture that touches a person who has been there since start-up (an office chair behind a seated user) stays in
   their body index until they leave it once; the background model cannot learn what it never sees uncovered. The pose
   model in phase 2 can trim the body index to pixels near the skeleton.

@@ -42,7 +42,8 @@
  * - Model: $LIBFREENECT2_POSE_MODEL, Config::model, the model CMake downloaded. A file next to it with `-fp16`
  *   before `.onnx` (made at build time if Python has `onnx` and `onnxconverter_common`) is preferred on the GPU.
  * - CUDA libraries (cudart 12, cuBLAS 12, cuDNN 9) are preloaded from $LIBFREENECT2_CUDA_LIBS or Config::cudaLibs
- *   (default /opt/resolve/libs when it exists); otherwise the normal library search path is used.
+ *   (folders separated by ':'; default /opt/resolve/libs when it exists); otherwise the normal library search path
+ *   is used. See doc/body_tracking.md for a setup without DaVinci Resolve.
  * The CUDA execution provider is tried first, then the CPU ($LIBFREENECT2_POSE_EP=cpu forces the CPU).
  */
 
@@ -76,7 +77,7 @@ public:
   {
     std::string model;       ///< ONNX model path; empty = default (see the file comment).
     std::string onnxruntime; ///< libonnxruntime.so path; empty = default.
-    std::string cudaLibs;    ///< Folder with libcudart.so.12, libcublas(Lt).so.12, libcudnn.so.9; empty = default.
+    std::string cudaLibs;    ///< Folder(s, ':'-separated) with libcudart.so.12, libcublas(Lt).so.12, libcudnn.so.9.
     bool cuda;               ///< Try the CUDA execution provider. Default true.
     Source source;           ///< Default Source_Ir.
     bool face;               ///< Fill Body::faceKeypoints. Default false.
