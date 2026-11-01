@@ -29,6 +29,8 @@
 #include <iostream>
 #include <cstdlib>
 #include <signal.h>
+#include <chrono>
+#include <thread>
 
 /// [headers]
 #include <libfreenect2/libfreenect2.hpp>
@@ -36,6 +38,7 @@
 #include <libfreenect2/registration.h>
 #include <libfreenect2/packet_pipeline.h>
 #include <libfreenect2/logger.h>
+#include <libfreenect2/recording.h>
 /// [headers]
 #ifdef EXAMPLES_WITH_OPENGL_SUPPORT
 #include "viewer.h"
@@ -115,7 +118,7 @@ int main(int argc, char *argv[])
   std::cerr << "Environment variables: LOGFILE=<protonect.log>" << std::endl;
   std::cerr << "Usage: " << program_path << " [-gpu=<id>] [gl | cl | clkde | cuda | cudakde | cudartc | cudartckde | cpu] [<device serial>]" << std::endl;
   std::cerr << "        [-noviewer] [-norgb | -nodepth] [-help] [-version]" << std::endl;
-  std::cerr << "        [-frames <number of frames to process>]" << std::endl;
+  std::cerr << "        [-frames <number of frames to process>] [-record <file> | -replay <file>]" << std::endl;
   std::cerr << "To pause and unpause: pkill -USR1 Protonect" << std::endl;
   size_t executable_name_idx = program_path.rfind("Protonect");
 
@@ -158,6 +161,7 @@ int main(int argc, char *argv[])
   int deviceId = -1; // only the OpenCL and CUDA pipelines take a device id
 #endif
   size_t framemax = -1;
+  std::string record_path, replay_path;
 
   for(int argI = 1; argI < argc; ++argI)
   {
@@ -258,6 +262,10 @@ int main(int argc, char *argv[])
     {
       enable_depth = false;
     }
+    else if((arg == "-record" || arg == "-replay") && argI + 1 < argc)
+    {
+      (arg == "-record" ? record_path : replay_path) = argv[++argI];
+    }
     else if(arg == "-frames")
     {
       ++argI;
@@ -279,6 +287,15 @@ int main(int argc, char *argv[])
     return -1;
   }
 
+  libfreenect2::RecordPacketPipeline *recorder = 0;
+  if (!record_path.empty())
+    pipeline = recorder = new libfreenect2::RecordPacketPipeline(record_path, pipeline);
+
+  libfreenect2::Freenect2Replay replay;
+  if (!replay_path.empty())
+    dev = replay.openRecording(replay_path, pipeline);
+  else
+  {
 /// [discovery]
   if(freenect2.enumerateDevices() == 0)
   {
@@ -301,6 +318,7 @@ int main(int argc, char *argv[])
   else
   {
     dev = freenect2.openDevice(serial);
+  }
   }
 
   if(dev == 0)
@@ -345,6 +363,8 @@ int main(int argc, char *argv[])
   std::cout << "device serial: " << dev->getSerialNumber() << std::endl;
   std::cout << "device firmware: " << dev->getFirmwareVersion() << std::endl;
 /// [start]
+  if (recorder && !recorder->startRecording(dev))
+    return -1;
 
 /// [registration setup]
   libfreenect2::Registration* registration = new libfreenect2::Registration(dev->getIrCameraParams(), dev->getColorCameraParams());
@@ -364,6 +384,14 @@ int main(int argc, char *argv[])
 /// [loop start]
   while(!protonect_shutdown && (framemax == (size_t)-1 || framecount < framemax))
   {
+    // A recording ends without more frames, and waitForNewFrame() cannot time out with every threading backend.
+    for (int i = 0; !replay_path.empty() && i < 200 && !listener.hasNewFrame() && !protonect_shutdown; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!replay_path.empty() && !listener.hasNewFrame())
+    {
+      std::cout << "end of recording, " << framecount << " frames" << std::endl;
+      break;
+    }
     if (!listener.waitForNewFrame(frames, 10*1000)) // 10 sconds
     {
       std::cout << "timeout!" << std::endl;

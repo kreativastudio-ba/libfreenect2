@@ -205,6 +205,14 @@ struct IrCameraTables: Freenect2Device::IrCameraParams
   }
 };
 
+/** Loads the x/z tables and lookup table derived from the IR camera parameters; shared with recording.cpp. */
+void loadIrCameraTables(DepthPacketProcessor *proc, const Freenect2Device::IrCameraParams &params)
+{
+  IrCameraTables tables(params);
+  proc->loadXZTables(&tables.xtable[0], &tables.ztable[0]);
+  proc->loadLookupTable(&tables.lut[0]);
+}
+
 /** Freenect2 device implementation. */
 class Freenect2DeviceImpl : public Freenect2Device
 {

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: ${{ matrix.compiler }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config clang \
+            libusb-1.0-0-dev libturbojpeg0-dev libglfw3-dev libgl-dev libgl1-mesa-dri xvfb xauth
+
+      # The OpenGL and CUDA RTC pipelines are built too; CUDA RTC loads NVRTC at runtime, so no toolkit is needed.
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS=-Werror
+
+      - name: Build
+        run: cmake --build build
+
+      # Replays tests/data/kinect.lf2r.tar.xz and compares with tests/data/*.ref. The GL pipeline runs on Mesa's
+      # software renderer in a virtual X server; CUDA RTC finds no GPU and is reported as skipped.
+      - name: Test
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a ctest --test-dir build --output-on-failure
