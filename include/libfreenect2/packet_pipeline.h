@@ -101,6 +101,17 @@ public:
   OpenGLPacketPipeline(void *parent_opengl_context = 0, bool debug = false);
   virtual ~OpenGLPacketPipeline();
 };
+
+/** Pipeline with OpenGL depth processing that leaves color as the camera's own JPEG.
+ * Color frames have format Frame::Raw: `data` holds the JPEG, `bytes_per_pixel` its length.
+ * For recording color without decoding and re-encoding it.
+ */
+class LIBFREENECT2_API OpenGLJpegPacketPipeline : public PacketPipeline
+{
+public:
+  OpenGLJpegPacketPipeline(void *parent_opengl_context = 0, bool debug = false);
+  virtual ~OpenGLJpegPacketPipeline();
+};
 #endif // LIBFREENECT2_WITH_OPENGL_SUPPORT
 
 #ifdef LIBFREENECT2_WITH_OPENCL_SUPPORT

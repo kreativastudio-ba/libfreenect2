@@ -142,6 +142,13 @@ OpenGLPacketPipeline::OpenGLPacketPipeline(void *parent_opengl_context, bool deb
 }
 
 OpenGLPacketPipeline::~OpenGLPacketPipeline() { }
+
+OpenGLJpegPacketPipeline::OpenGLJpegPacketPipeline(void *parent_opengl_context, bool debug)
+{
+  comp_->initialize(new DumpRgbPacketProcessor(), new OpenGLDepthPacketProcessor(parent_opengl_context, debug));
+}
+
+OpenGLJpegPacketPipeline::~OpenGLJpegPacketPipeline() { }
 #endif // LIBFREENECT2_WITH_OPENGL_SUPPORT
 
 

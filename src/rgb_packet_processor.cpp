@@ -55,7 +55,7 @@ DumpRgbPacketProcessor::~DumpRgbPacketProcessor() {}
 
 void DumpRgbPacketProcessor::process(const RgbPacket &packet)
 {
-  Frame *frame = new Frame(1, 1, 1920*1080*4);
+  Frame *frame = new Frame(1, 1, packet.jpeg_buffer_length);  // the JPEG only, not a decoded frame's worth
   frame->sequence = packet.sequence;
   frame->timestamp = packet.timestamp;
   frame->exposure = packet.exposure;

@@ -87,6 +87,18 @@ public:
    */
   void undistortDepth(const Frame* depth, Frame* undistorted) const;
 
+  /** Depth for every color pixel, dense and with crisp edges.
+   * The undistorted depth image is drawn into the color image as a triangle mesh (z-buffered, depth
+   * interpolated across each triangle). Triangles whose corners differ by more than `max_jump` times
+   * their nearest depth are dropped, so foreground and background never blend; the thin gaps that leaves
+   * are filled with the nearest depth sample. Unlike `bigdepth` from apply(), surfaces are interpolated
+   * instead of splatted, so they are smooth and not dilated.
+   * @param depth Depth image (512x424 float, millimeter)
+   * @param[out] colordepth Depth in millimeter for each color pixel (1920x1080 float), 0 = no depth
+   * @param max_jump Largest depth step between neighbouring depth pixels on one surface, relative to depth
+   */
+  void colorDepth(const Frame* depth, Frame* colordepth, float max_jump = 0.04f) const;
+
   /** Construct a 3-D point with color in a point cloud.
    * @param undistorted Undistorted depth frame from apply().
    * @param registered Registered color frame from apply().

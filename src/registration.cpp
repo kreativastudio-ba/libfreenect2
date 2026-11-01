@@ -29,7 +29,10 @@
 #define _USE_MATH_DEFINES
 #include <math.h>
 #include <libfreenect2/registration.h>
+#include <algorithm>
+#include <cmath>
 #include <limits>
+#include <vector>
 
 namespace libfreenect2
 {
@@ -51,6 +54,7 @@ public:
   void apply(int dx, int dy, float dz, float& cx, float &cy) const;
   void apply(const Frame* rgb, const Frame* depth, Frame* undistorted, Frame* registered, const bool enable_filter, Frame* bigdepth, int* color_depth_map) const;
   void undistortDepth(const Frame *depth, Frame *undistorted) const;
+  void colorDepth(const Frame* depth, Frame* colordepth, float max_jump) const;
   void getPointXYZRGB (const Frame* undistorted, const Frame* registered, int r, int c, float& x, float& y, float& z, float& rgb) const;
   void getPointXYZ (const Frame* undistorted, int r, int c, float& x, float& y, float& z) const;
   void distort(int mx, int my, float& dx, float& dy) const;
@@ -273,6 +277,11 @@ void RegistrationImpl::apply(const Frame *rgb, const Frame *depth, Frame *undist
   if (!color_depth_map) delete[] depth_to_c_off;
 }
 
+void Registration::colorDepth(const Frame* depth, Frame* colordepth, float max_jump) const
+{
+  impl_->colorDepth(depth, colordepth, max_jump);
+}
+
 void Registration::undistortDepth(const Frame *depth, Frame *undistorted) const
 {
   impl_->undistortDepth(depth, undistorted);
@@ -400,6 +409,79 @@ RegistrationImpl::RegistrationImpl(Freenect2Device::IrCameraParams depth_p, Free
       *map_yi++ = (int)(ry + 0.5f);
     }
   }
+}
+
+void RegistrationImpl::colorDepth(const Frame* depth, Frame* colordepth, float max_jump) const
+{
+  if (!depth || !colordepth || depth->width != 512 || depth->height != 424 || depth->bytes_per_pixel != 4 ||
+      colordepth->width != 1920 || colordepth->height != 1080 || colordepth->bytes_per_pixel != 4)
+    return;
+
+  const int W = 1920, H = 1080, DW = 512, DH = 424;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float *in = (const float*)depth->data;
+  float *out = (float*)colordepth->data;
+  std::vector<float> splat(W * H, inf);
+  std::vector<float> px(DW * DH), py(DW * DH), pz(DW * DH, 0.0f);
+
+  // every undistorted depth pixel: its depth and position in the color image (pixel centers at integers)
+  for (int i = 0; i < DW * DH; ++i) {
+    const int index = distort_map[i];
+    const float z = index < 0 ? 0.0f : in[index];
+    if (!(z > 0.0f) || !std::isfinite(z))
+      continue;
+    pz[i] = z;
+    px[i] = (depth_to_color_map_x[i] + color.shift_m / z) * color.fx + color.cx;
+    py[i] = depth_to_color_map_y[i];
+    // nearest-sample fallback: a 3x3 footprint per sample, nearest depth wins
+    const int cx = (int)std::floor(px[i] + 0.5f), cy = (int)std::floor(py[i] + 0.5f);
+    for (int y = std::max(cy - 1, 0); y <= std::min(cy + 1, H - 1); ++y)
+      for (int x = std::max(cx - 1, 0); x <= std::min(cx + 1, W - 1); ++x)
+        if (z < splat[y * W + x])
+          splat[y * W + x] = z;
+  }
+
+  std::fill(out, out + W * H, inf);
+  // two triangles per 2x2 block of depth pixels
+  static const int tri[2][3] = {{0, 1, 2}, {1, 3, 2}};
+  for (int y = 0; y + 1 < DH; ++y)
+    for (int x = 0; x + 1 < DW; ++x) {
+      const int q[4] = {y * DW + x, y * DW + x + 1, (y + 1) * DW + x, (y + 1) * DW + x + 1};
+      for (int t = 0; t < 2; ++t) {
+        const int a = q[tri[t][0]], b = q[tri[t][1]], c = q[tri[t][2]];
+        const float za = pz[a], zb = pz[b], zc = pz[c];
+        if (za <= 0.0f || zb <= 0.0f || zc <= 0.0f)
+          continue;
+        const float zmin = std::min(za, std::min(zb, zc)), zmax = std::max(za, std::max(zb, zc));
+        if (zmax - zmin > max_jump * zmin)
+          continue;
+        const float ax = px[a], ay = py[a], bx = px[b], by = py[b], cx = px[c], cy = py[c];
+        const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (std::fabs(area) < 1e-6f)
+          continue;
+        const int x0 = std::max((int)std::ceil(std::min(ax, std::min(bx, cx))), 0);
+        const int x1 = std::min((int)std::floor(std::max(ax, std::max(bx, cx))), W - 1);
+        const int y0 = std::max((int)std::ceil(std::min(ay, std::min(by, cy))), 0);
+        const int y1 = std::min((int)std::floor(std::max(ay, std::max(by, cy))), H - 1);
+        const float eps = -1e-4f;  // shared edges are drawn by both triangles; the z-test keeps one
+        for (int v = y0; v <= y1; ++v)
+          for (int u = x0; u <= x1; ++u) {
+            const float wa = ((bx - u) * (cy - v) - (by - v) * (cx - u)) / area;
+            const float wb = ((cx - u) * (ay - v) - (cy - v) * (ax - u)) / area;
+            const float wc = 1.0f - wa - wb;
+            if (wa < eps || wb < eps || wc < eps)
+              continue;
+            const float z = wa * za + wb * zb + wc * zc;
+            float &o = out[v * W + u];
+            if (z < o)
+              o = z;
+          }
+      }
+    }
+
+  for (int i = 0; i < W * H; ++i)
+    if (out[i] == inf)
+      out[i] = splat[i] == inf ? 0.0f : splat[i];
 }
 
 } /* namespace libfreenect2 */
