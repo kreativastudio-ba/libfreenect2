@@ -479,6 +479,14 @@ INSTALL(FILES "${PROJECT_BINARY_DIR}/freenect2.pc" DESTINATION lib/pkgconfig/)
 
 ADD_SUBDIRECTORY(${MY_DIR}/doc)
 
+# Body tracking (body index, skeletons) on top of the depth stream: library freenect2_body.
+OPTION(BUILD_BODY "Build freenect2_body (body tracking)" ON)
+SET(HAVE_Body disabled)
+IF(BUILD_BODY)
+  SET(HAVE_Body yes)
+  ADD_SUBDIRECTORY(${MY_DIR}/src/body)
+ENDIF()
+
 SET(HAVE_Examples disabled)
 IF(BUILD_EXAMPLES)
   SET(HAVE_Examples yes)
