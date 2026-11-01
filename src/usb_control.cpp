@@ -132,7 +132,7 @@ namespace libusb_ext
 
   int get_max_iso_packet_size(libusb_device *device, int configuration, int alternate_setting, int endpoint)
   {
-    libusb_config_descriptor *config_desc;
+    libusb_config_descriptor *config_desc = NULL;
     int r = LIBUSB_ERROR_NOT_FOUND;
 
     r = libusb_get_config_descriptor_by_value(device, configuration, &config_desc);
