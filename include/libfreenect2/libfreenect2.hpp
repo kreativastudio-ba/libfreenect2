@@ -357,6 +357,19 @@ public:
    */
   Freenect2Device *openDevice(const std::vector<std::string>& frame_filenames, const PacketPipeline *factory);
 
+  /** Open a file written by RecordPacketPipeline (see recording.h) as a device.
+   * Its packets go through the pipeline like a live device's, and the device reports the recorded
+   * serial number, firmware version and camera parameters. Playback runs on its own thread from
+   * start() to the end of the file. Delete the device when done.
+   * @param path Recording file.
+   * @param factory New PacketPipeline instance, 0 for the default one. This is always automatically freed.
+   * @param realtime true: packets come at the recorded pace, colour and depth are decoded in parallel, and packets
+   * that come while the pipeline is busy are dropped, like a live device. false: every packet is decoded in file
+   * order on the playback thread, as fast as the pipeline goes (deterministic, for tests and batch processing).
+   * @return New device object, or NULL if the file cannot be read
+   */
+  Freenect2Device *openRecording(const std::string &path, const PacketPipeline *factory = 0, bool realtime = true);
+
 private:
   Freenect2ReplayImpl *impl_;
 

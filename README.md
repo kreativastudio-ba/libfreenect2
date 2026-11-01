@@ -255,3 +255,4 @@ Note: Ubuntu 12.04 is too old to support. Debian jessie may also be too old, and
 * Run the test program: `./bin/Protonect`
 * Run OpenNI2 test (optional): `sudo apt-get install openni2-utils && sudo make install-openni2 && NiViewer2`. Environment variable `LIBFREENECT2_PIPELINE` can be set to `cl`, `cuda`, etc to specify the pipeline.
 * Use the Kinect as a webcam (optional): `./bin/kinect_webcam`, see [examples/kinect_webcam/README.md](examples/kinect_webcam/README.md) for the v4l2loopback setup.
+* Record and replay without the Kinect (optional): `./bin/kinect_record session.lf2r 10` records 10 seconds (or `./bin/Protonect -record session.lf2r`), and `./bin/Protonect -replay session.lf2r [cpu | gl | cudartc | ...]` plays it back in real time through any pipeline. In code these are `RecordPacketPipeline` and `Freenect2Replay::openRecording()`; [include/libfreenect2/recording.h](include/libfreenect2/recording.h) documents them and the file format.
