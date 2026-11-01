@@ -39,7 +39,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -55,6 +58,7 @@ static const uint32_t VERSION = 1;
 static const size_t DEPTH_HEADER = 16, JPEG_HEADER = 28;
 static const size_t DEPTH_PACKET_SIZE = 10 * 512 * 424 * 11 / 8; // as DepthPacketStreamParser
 static const size_t RGB_BUFFER_SIZE = 2 * 1024 * 1024;           // as RgbPacketStreamParser
+static const size_t MAX_QUEUED = 256 * 1024 * 1024;             // packets waiting for the disk, ~3 s
 
 // The INFO chunk stores the parameter structs as they are in memory.
 static_assert(sizeof(Freenect2Device::IrCameraParams) == 9 * 4 && sizeof(Freenect2Device::ColorCameraParams) == 26 * 4, "format v1 layout");
@@ -103,7 +107,10 @@ struct PayloadReader
   }
 };
 
-/** The file of a RecordPacketPipeline, written from the colour and depth processing threads. */
+/** The file of a RecordPacketPipeline. The colour and depth processing threads queue their packets; a thread of
+ * its own writes them, so a disk that stalls for a moment (writeback, a journal commit) does not hold up decoding,
+ * which would drop packets from the stream and the recording. Beyond MAX_QUEUED bytes, write() waits for the disk.
+ */
 class RecordingWriter
 {
 public:
@@ -114,8 +121,31 @@ public:
   size_t depth_left, color_left;
   std::vector<unsigned char> p0;
 
-  RecordingWriter(const std::string &path): file(fopen(path.c_str(), "wb")), recording(false), start_us(0), depth_left(0), color_left(0)
+  std::mutex qlock; // the queue; taken after lock, never before
+  std::condition_variable queued_cv, space_cv;
+  std::deque<std::vector<unsigned char> > queue;
+  std::vector<std::vector<unsigned char> > spare;
+  size_t queued;
+  bool quit;
+  std::atomic<bool> failed;
+  std::thread *disk;
+
+  RecordingWriter(const std::string &path): file(0), recording(false), start_us(0), depth_left(0), color_left(0),
+    queued(0), quit(false), failed(false), disk(0)
   {
+    if (!path.empty())
+      open(path);
+  }
+
+  ~RecordingWriter()
+  {
+    close();
+  }
+
+  // Creates the file and writes the file header. Called with the lock held (or from the constructor).
+  bool open(const std::string &path)
+  {
+    file = fopen(path.c_str(), "wb");
     if (file && (!littleEndian() || fwrite(MAGIC, sizeof(MAGIC), 1, file) != 1 || fwrite(&VERSION, 4, 1, file) != 1))
     {
       fclose(file);
@@ -123,26 +153,124 @@ public:
     }
     if (!file)
       LOG_ERROR << "cannot write recording " << path;
+    return file != 0;
   }
 
-  ~RecordingWriter()
+  // Called with the lock held. Writes what is queued first.
+  void close()
   {
+    if (disk)
+    {
+      {
+        std::lock_guard<std::mutex> q(qlock);
+        quit = true;
+      }
+      queued_cv.notify_all();
+      disk->join();
+      delete disk;
+      disk = 0;
+    }
     if (file)
       fclose(file);
+    file = 0;
+    recording = false;
   }
 
-  // Called with the lock held. Flushed per chunk so the file is complete even if the app never frees the pipeline.
+  // Writes the INFO chunk and starts recording packets. Called with the lock held.
+  bool start(Freenect2Device *device, size_t max_depth_packets, size_t max_color_packets)
+  {
+    if (!file || recording)
+      return false;
+    if (p0.size() < sizeof(protocol::P0TablesResponse))
+    {
+      LOG_ERROR << "startRecording() must be called after the device has started";
+      return false;
+    }
+
+    std::string serial = device->getSerialNumber(), firmware = device->getFirmwareVersion();
+    Freenect2Device::IrCameraParams ir = device->getIrCameraParams();
+    Freenect2Device::ColorCameraParams color = device->getColorCameraParams();
+    std::vector<unsigned char> info;
+    putBytes(info, serial.data(), serial.size());
+    putBytes(info, firmware.data(), firmware.size());
+    put(info, ir);
+    put(info, color);
+    putBytes(info, &p0[0], p0.size());
+    uint32_t size = info.size();
+    if (fwrite("INFO", 4, 1, file) != 1 || fwrite(&size, 4, 1, file) != 1 || fwrite(&info[0], size, 1, file) != 1 || fflush(file) != 0)
+    {
+      LOG_ERROR << "recording: cannot write the file";
+      return false;
+    }
+    quit = false;
+    failed = false;
+    disk = new std::thread(&RecordingWriter::writeQueue, this);
+
+    start_us = microseconds();
+    depth_left = max_depth_packets ? max_depth_packets : (size_t)-1;
+    color_left = max_color_packets ? max_color_packets : (size_t)-1;
+    recording = true;
+    LOG_INFO << "recording started";
+    return true;
+  }
+
+  // Called with the lock held: queues the chunk for writeQueue(). False once a write has failed.
   bool writeChunk(const char *type, const std::vector<unsigned char> &head, const unsigned char *data, size_t length)
   {
-    uint32_t size = head.size() + length;
-    bool ok = fwrite(type, 4, 1, file) == 1 && fwrite(&size, 4, 1, file) == 1 &&
-      fwrite(&head[0], head.size(), 1, file) == 1 && (length == 0 || fwrite(data, length, 1, file) == 1) && fflush(file) == 0;
-    if (!ok)
+    if (failed)
     {
       LOG_ERROR << "recording: write failed, recording stopped";
       recording = false;
+      return false;
     }
-    return ok;
+    uint32_t size = head.size() + length;
+    std::unique_lock<std::mutex> q(qlock);
+    space_cv.wait(q, [this] { return queued < MAX_QUEUED || failed; });
+    std::vector<unsigned char> chunk;
+    if (!spare.empty())
+    {
+      chunk.swap(spare.back());
+      spare.pop_back();
+    }
+    q.unlock(); // copy outside the queue lock
+    chunk.resize(8 + size);
+    memcpy(&chunk[0], type, 4);
+    memcpy(&chunk[4], &size, 4);
+    memcpy(&chunk[8], &head[0], head.size());
+    if (length)
+      memcpy(&chunk[8 + head.size()], data, length);
+    q.lock();
+    queued += chunk.size();
+    queue.push_back(std::vector<unsigned char>());
+    queue.back().swap(chunk);
+    q.unlock();
+    queued_cv.notify_one();
+    return true;
+  }
+
+  // The disk thread. Flushed per chunk so the file is complete even if the app never frees the pipeline.
+  void writeQueue()
+  {
+    this_thread::set_name("recording");
+    std::unique_lock<std::mutex> q(qlock);
+    for (;;)
+    {
+      queued_cv.wait(q, [this] { return !queue.empty() || quit; });
+      if (queue.empty())
+        break;
+      std::vector<unsigned char> chunk;
+      chunk.swap(queue.front());
+      queue.pop_front();
+      q.unlock();
+      bool ok = !failed && fwrite(&chunk[0], chunk.size(), 1, file) == 1 && fflush(file) == 0;
+      q.lock();
+      if (!ok)
+        failed = true;
+      queued -= chunk.size();
+      if (spare.size() < 4)
+        spare.push_back(std::vector<unsigned char>()), spare.back().swap(chunk);
+      space_cv.notify_all();
+    }
   }
 
   std::vector<unsigned char> packetHead(uint32_t sequence, uint32_t timestamp)
@@ -271,38 +399,92 @@ bool RecordPacketPipeline::startRecording(Freenect2Device *device, size_t max_de
 {
   RecordingWriter &w = impl_->writer;
   lock_guard l(w.lock);
-  if (!w.file || w.recording)
-    return false;
-  if (w.p0.size() < sizeof(protocol::P0TablesResponse))
-  {
-    LOG_ERROR << "startRecording() must be called after the device has started";
-    return false;
-  }
+  return w.start(device, max_depth_packets, max_color_packets);
+}
 
-  std::string serial = device->getSerialNumber(), firmware = device->getFirmwareVersion();
-  Freenect2Device::IrCameraParams ir = device->getIrCameraParams();
-  Freenect2Device::ColorCameraParams color = device->getColorCameraParams();
-  std::vector<unsigned char> info;
-  putBytes(info, serial.data(), serial.size());
-  putBytes(info, firmware.data(), firmware.size());
-  put(info, ir);
-  put(info, color);
-  putBytes(info, &w.p0[0], w.p0.size());
-  if (!w.writeChunk("INFO", info, 0, 0))
-    return false;
+bool RecordPacketPipeline::startRecording(Freenect2Device *device, const std::string &path)
+{
+  RecordingWriter &w = impl_->writer;
+  lock_guard l(w.lock);
+  w.close();
+  return w.open(path) && w.start(device, 0, 0);
+}
 
-  w.start_us = microseconds();
-  w.depth_left = max_depth_packets ? max_depth_packets : (size_t)-1;
-  w.color_left = max_color_packets ? max_color_packets : (size_t)-1;
-  w.recording = true;
-  LOG_INFO << "recording started";
-  return true;
+void RecordPacketPipeline::stopRecording()
+{
+  RecordingWriter &w = impl_->writer;
+  lock_guard l(w.lock);
+  if (w.recording)
+    LOG_INFO << "recording stopped";
+  w.close();
+}
+
+bool RecordPacketPipeline::isRecording() const
+{
+  RecordingWriter &w = impl_->writer;
+  lock_guard l(w.lock);
+  return w.recording && !w.failed;
 }
 
 PacketPipeline::PacketParser *RecordPacketPipeline::getRgbPacketParser() const { return &impl_->rgb_parser; }
 PacketPipeline::PacketParser *RecordPacketPipeline::getIrPacketParser() const { return &impl_->depth_parser; }
 RgbPacketProcessor *RecordPacketPipeline::getRgbPacketProcessor() const { return &impl_->rgb; }
 DepthPacketProcessor *RecordPacketPipeline::getDepthPacketProcessor() const { return &impl_->depth; }
+
+/** What the file header and the INFO chunk say. */
+struct RecordingInfo
+{
+  std::string serial, firmware, p0;
+  Freenect2Device::IrCameraParams ir;
+  Freenect2Device::ColorCameraParams color;
+
+  // Reads the file header and the INFO chunk, leaving the file at the first packet.
+  bool read(FILE *file, const std::string &path)
+  {
+    char magic[sizeof(MAGIC)], type[4];
+    uint32_t version = 0, size = 0;
+    if (!file || fread(magic, sizeof(magic), 1, file) != 1 || memcmp(magic, MAGIC, sizeof(MAGIC)) != 0 || !littleEndian())
+    {
+      LOG_ERROR << path << " is not a libfreenect2 recording";
+      return false;
+    }
+    if (fread(&version, 4, 1, file) != 1 || version != VERSION)
+    {
+      LOG_ERROR << path << ": unsupported recording version " << version;
+      return false;
+    }
+
+    std::vector<unsigned char> info;
+    if (fread(type, 4, 1, file) == 1 && memcmp(type, "INFO", 4) == 0 && fread(&size, 4, 1, file) == 1 && size < (1u << 24))
+    {
+      info.resize(size);
+      if (size == 0 || fread(&info[0], size, 1, file) != 1)
+        info.clear();
+    }
+    PayloadReader r(info);
+    r.getBytes(serial);
+    r.getBytes(firmware);
+    r.get(ir);
+    r.get(color);
+    r.getBytes(p0);
+    if (info.empty() || !r.ok || p0.size() < sizeof(protocol::P0TablesResponse))
+    {
+      LOG_ERROR << path << ": missing or bad INFO chunk";
+      return false;
+    }
+    return true;
+  }
+
+  // Loads what the depth decoder needs from the device into the pipeline.
+  void setup(const PacketPipeline *pipeline) const
+  {
+    DepthPacketProcessor *depth = pipeline->getDepthPacketProcessor();
+    if (!depth)
+      return;
+    loadIrCameraTables(depth, ir);
+    depth->loadP0TablesFromCommandResponse((unsigned char *)&p0[0], p0.size());
+  }
+};
 
 /** Plays a recording through a pipeline on its own thread. */
 class RecordingReplayDevice : public Freenect2Device
@@ -333,43 +515,15 @@ public:
   bool open(const std::string &path)
   {
     file_ = fopen(path.c_str(), "rb");
-    char magic[sizeof(MAGIC)], type[4];
-    uint32_t version = 0, size = 0;
-    if (!file_ || fread(magic, sizeof(magic), 1, file_) != 1 || memcmp(magic, MAGIC, sizeof(MAGIC)) != 0 || !littleEndian())
-    {
-      LOG_ERROR << path << " is not a libfreenect2 recording";
+    RecordingInfo info;
+    if (!info.read(file_, path))
       return false;
-    }
-    if (fread(&version, 4, 1, file_) != 1 || version != VERSION)
-    {
-      LOG_ERROR << path << ": unsupported recording version " << version;
-      return false;
-    }
-
-    std::vector<unsigned char> info;
-    if (fread(type, 4, 1, file_) == 1 && memcmp(type, "INFO", 4) == 0 && fread(&size, 4, 1, file_) == 1 && size < (1u << 24))
-    {
-      info.resize(size);
-      if (size == 0 || fread(&info[0], size, 1, file_) != 1)
-        info.clear();
-    }
-    PayloadReader r(info);
-    std::string p0;
-    r.getBytes(serial_);
-    r.getBytes(firmware_);
-    r.get(ir_params_);
-    r.get(color_params_);
-    r.getBytes(p0);
-    if (info.empty() || !r.ok || p0.size() < sizeof(protocol::P0TablesResponse))
-    {
-      LOG_ERROR << path << ": missing or bad INFO chunk";
-      return false;
-    }
     data_start_ = ftell(file_);
-
-    setIrCameraParams(ir_params_);
-    if (pipeline_->getDepthPacketProcessor())
-      pipeline_->getDepthPacketProcessor()->loadP0TablesFromCommandResponse((unsigned char *)&p0[0], p0.size());
+    serial_ = info.serial;
+    firmware_ = info.firmware;
+    ir_params_ = info.ir;
+    color_params_ = info.color;
+    info.setup(pipeline_);
     LOG_INFO << "replaying " << path << " (serial " << serial_ << ", firmware " << firmware_ << ")";
     return true;
   }
@@ -559,6 +713,150 @@ Freenect2Device *Freenect2Replay::openRecording(const std::string &path, const P
     return 0;
   }
   return device;
+}
+
+class RecordingReaderImpl
+{
+public:
+  struct Entry
+  {
+    RecordingReader::Packet packet;
+    long offset; // of the packet data in the file (long is 64-bit on Linux and macOS)
+    size_t length;
+  };
+
+  const PacketPipeline *pipeline;
+  FILE *file;
+  RecordingInfo info;
+  std::vector<Entry> index;
+
+  RecordingReaderImpl(const PacketPipeline *pipeline): pipeline(pipeline), file(0) {}
+  ~RecordingReaderImpl()
+  {
+    if (file)
+      fclose(file);
+    delete pipeline;
+  }
+
+  // Reads the chunk headers and the packet headers; skips the data.
+  bool open(const std::string &path)
+  {
+    if (file)
+      fclose(file);
+    file = fopen(path.c_str(), "rb");
+    index.clear();
+    if (!info.read(file, path))
+      return false;
+    info.setup(pipeline);
+    char type[4];
+    uint32_t size;
+    while (fread(type, 4, 1, file) == 1 && fread(&size, 4, 1, file) == 1)
+    {
+      bool depth = memcmp(type, "DPTH", 4) == 0 && size == DEPTH_HEADER + DEPTH_PACKET_SIZE;
+      bool color = memcmp(type, "JPEG", 4) == 0 && size > JPEG_HEADER && size - JPEG_HEADER <= RGB_BUFFER_SIZE;
+      size_t head_size = depth ? DEPTH_HEADER : color ? JPEG_HEADER : 0;
+      unsigned char head[JPEG_HEADER];
+      if (head_size && fread(head, head_size, 1, file) != 1)
+        break;
+      Entry e = Entry();
+      e.offset = ftell(file);
+      e.length = size - head_size;
+      if (fseek(file, e.length, SEEK_CUR) != 0)
+        break;
+      if (!depth && !color)
+        continue; // unknown chunk types and packets of a wrong size, as in a replay
+      RecordingReader::Packet &p = e.packet;
+      p.type = depth ? RecordingReader::Depth : RecordingReader::Color;
+      memcpy(&p.time, head, 8);
+      memcpy(&p.sequence, head + 8, 4);
+      memcpy(&p.timestamp, head + 12, 4);
+      if (color)
+      {
+        memcpy(&p.exposure, head + 16, 4);
+        memcpy(&p.gain, head + 20, 4);
+        memcpy(&p.gamma, head + 24, 4);
+      }
+      index.push_back(e);
+    }
+    // fseek() past the end succeeds: drop a last packet that the file does not hold completely.
+    fseek(file, 0, SEEK_END);
+    long end = ftell(file);
+    while (!index.empty() && index.back().offset + (long)index.back().length > end)
+      index.pop_back();
+    LOG_INFO << path << ": " << index.size() << " packets";
+    return true;
+  }
+
+  static void setData(DepthPacket &p, unsigned char *data, size_t n) { p.buffer = data; p.buffer_length = n; }
+  static void setData(RgbPacket &p, unsigned char *data, size_t n) { p.jpeg_buffer = data; p.jpeg_buffer_length = n; }
+
+  template <class Packet> bool decode(PacketProcessor<Packet> *proc, Packet &packet, size_t buffer_size, const Entry &e)
+  {
+    if (!proc)
+      return false;
+    proc->allocateBuffer(packet, buffer_size);
+    bool ok = packet.memory && packet.memory->data && packet.memory->capacity >= e.length &&
+      fseek(file, e.offset, SEEK_SET) == 0 && fread(packet.memory->data, e.length, 1, file) == 1;
+    if (ok)
+    {
+      setData(packet, packet.memory->data, e.length);
+      proc->process(packet);
+    }
+    if (packet.memory)
+      proc->releaseBuffer(packet);
+    return ok;
+  }
+};
+
+RecordingReader::RecordingReader(const PacketPipeline *pipeline):
+  impl_(new RecordingReaderImpl(pipeline ? pipeline : createDefaultPacketPipeline()))
+{
+}
+
+RecordingReader::~RecordingReader()
+{
+  delete impl_;
+}
+
+bool RecordingReader::open(const std::string &path) { return impl_->open(path); }
+size_t RecordingReader::size() const { return impl_->index.size(); }
+const RecordingReader::Packet &RecordingReader::packet(size_t i) const { return impl_->index[i].packet; }
+std::string RecordingReader::getSerialNumber() const { return impl_->info.serial; }
+std::string RecordingReader::getFirmwareVersion() const { return impl_->info.firmware; }
+Freenect2Device::IrCameraParams RecordingReader::getIrCameraParams() const { return impl_->info.ir; }
+Freenect2Device::ColorCameraParams RecordingReader::getColorCameraParams() const { return impl_->info.color; }
+
+void RecordingReader::setColorFrameListener(FrameListener *listener)
+{
+  if (impl_->pipeline->getRgbPacketProcessor())
+    impl_->pipeline->getRgbPacketProcessor()->setFrameListener(listener);
+}
+
+void RecordingReader::setIrAndDepthFrameListener(FrameListener *listener)
+{
+  if (impl_->pipeline->getDepthPacketProcessor())
+    impl_->pipeline->getDepthPacketProcessor()->setFrameListener(listener);
+}
+
+bool RecordingReader::decode(size_t i)
+{
+  if (i >= impl_->index.size())
+    return false;
+  const RecordingReaderImpl::Entry &e = impl_->index[i];
+  if (e.packet.type == Depth)
+  {
+    DepthPacket packet = DepthPacket();
+    packet.sequence = e.packet.sequence;
+    packet.timestamp = e.packet.timestamp;
+    return impl_->decode(impl_->pipeline->getDepthPacketProcessor(), packet, DEPTH_PACKET_SIZE, e);
+  }
+  RgbPacket packet = RgbPacket();
+  packet.sequence = e.packet.sequence;
+  packet.timestamp = e.packet.timestamp;
+  packet.exposure = e.packet.exposure;
+  packet.gain = e.packet.gain;
+  packet.gamma = e.packet.gamma;
+  return impl_->decode(impl_->pipeline->getRgbPacketProcessor(), packet, RGB_BUFFER_SIZE, e);
 }
 
 } /* namespace libfreenect2 */

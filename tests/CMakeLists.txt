@@ -14,17 +14,21 @@ EXECUTE_PROCESS(COMMAND ${CMAKE_COMMAND} -E tar xf "${CMAKE_CURRENT_SOURCE_DIR}/
 
 ADD_TEST(NAME replay_cpu COMMAND replay_test check ${RECORDING} ${REFERENCE} cpu)
 ADD_TEST(NAME replay_roundtrip COMMAND replay_test roundtrip ${RECORDING} "${CMAKE_CURRENT_BINARY_DIR}/roundtrip.lf2r")
-SET(TESTS replay_cpu replay_roundtrip)
+ADD_TEST(NAME replay_roundtrip_ondemand COMMAND replay_test roundtrip ${RECORDING} "${CMAKE_CURRENT_BINARY_DIR}/ondemand.lf2r" ondemand)
+ADD_TEST(NAME replay_seek_cpu COMMAND replay_test seek ${RECORDING} cpu)
+SET(TESTS replay_cpu replay_roundtrip replay_roundtrip_ondemand replay_seek_cpu)
 
 # The GPU pipelines filter a little differently from the CPU one and share a reference; they skip where they cannot run.
 SET(GPU_REFERENCE "${CMAKE_CURRENT_SOURCE_DIR}/data/kinect_gpu.ref")
 IF(LIBFREENECT2_WITH_OPENGL_SUPPORT)
   ADD_TEST(NAME replay_gl COMMAND replay_test check ${RECORDING} ${GPU_REFERENCE} gl)
-  LIST(APPEND TESTS replay_gl)
+  ADD_TEST(NAME replay_seek_gl COMMAND replay_test seek ${RECORDING} gl)
+  LIST(APPEND TESTS replay_gl replay_seek_gl)
 ENDIF()
 IF(LIBFREENECT2_WITH_CUDA_RTC_SUPPORT)
   ADD_TEST(NAME replay_cudartc COMMAND replay_test check ${RECORDING} ${GPU_REFERENCE} cudartc)
-  LIST(APPEND TESTS replay_cudartc)
+  ADD_TEST(NAME replay_seek_cudartc COMMAND replay_test seek ${RECORDING} cudartc)
+  LIST(APPEND TESTS replay_cudartc replay_seek_cudartc)
 ENDIF()
 SET_TESTS_PROPERTIES(${TESTS} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
