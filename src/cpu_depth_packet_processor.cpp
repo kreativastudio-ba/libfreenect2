@@ -31,6 +31,7 @@
 #include <libfreenect2/protocol/response.h>
 #include <libfreenect2/logging.h>
 
+#include <cstddef>
 #include <fstream>
 
 #include <limits>
@@ -831,26 +832,30 @@ void CpuDepthPacketProcessor::setConfiguration(const libfreenect2::DepthPacketPr
 void CpuDepthPacketProcessor::loadP0TablesFromCommandResponse(unsigned char* buffer, size_t buffer_length)
 {
   // TODO: check known header fields (headersize, tablesize)
-  libfreenect2::protocol::P0TablesResponse* p0table = (libfreenect2::protocol::P0TablesResponse*)buffer;
+  typedef libfreenect2::protocol::P0TablesResponse P0TablesResponse;
 
-  if(buffer_length < sizeof(libfreenect2::protocol::P0TablesResponse))
+  if(buffer_length < sizeof(P0TablesResponse))
   {
     LOG_ERROR << "P0Table response too short!";
     return;
   }
 
+  // The tables are members of a packed struct and may be unaligned: address them as bytes, Mat copies them bytewise.
+  unsigned char *p0table0 = buffer + offsetof(P0TablesResponse, p0table0);
+  unsigned char *p0table1 = buffer + offsetof(P0TablesResponse, p0table1);
+  unsigned char *p0table2 = buffer + offsetof(P0TablesResponse, p0table2);
+
   if(impl_->flip_ptables)
   {
-    flipHorizontal(Mat<uint16_t>(424, 512, p0table->p0table0), impl_->p0_table0);
-    flipHorizontal(Mat<uint16_t>(424, 512, p0table->p0table1), impl_->p0_table1);
-    flipHorizontal(Mat<uint16_t>(424, 512, p0table->p0table2), impl_->p0_table2);
+    flipHorizontal(Mat<uint16_t>(424, 512, p0table0), impl_->p0_table0);
+    flipHorizontal(Mat<uint16_t>(424, 512, p0table1), impl_->p0_table1);
+    flipHorizontal(Mat<uint16_t>(424, 512, p0table2), impl_->p0_table2);
   }
   else
   {
-    Mat<uint16_t> p00(424, 512, p0table->p0table0);
-    p00.copyTo(impl_->p0_table0);
-    Mat<uint16_t>(424, 512, p0table->p0table1).copyTo(impl_->p0_table1);
-    Mat<uint16_t>(424, 512, p0table->p0table2).copyTo(impl_->p0_table2);
+    Mat<uint16_t>(424, 512, p0table0).copyTo(impl_->p0_table0);
+    Mat<uint16_t>(424, 512, p0table1).copyTo(impl_->p0_table1);
+    Mat<uint16_t>(424, 512, p0table2).copyTo(impl_->p0_table2);
   }
 
   impl_->fillTrigTable(impl_->p0_table0, impl_->trig_table0);
