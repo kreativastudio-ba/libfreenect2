@@ -154,7 +154,9 @@ int main(int argc, char *argv[])
   bool viewer_enabled = true;
   bool enable_rgb = true;
   bool enable_depth = true;
-  int deviceId = -1;
+#if defined(LIBFREENECT2_WITH_OPENCL_SUPPORT) || defined(LIBFREENECT2_WITH_CUDA_SUPPORT)
+  int deviceId = -1; // only the OpenCL and CUDA pipelines take a device id
+#endif
   size_t framemax = -1;
 
   for(int argI = 1; argI < argc; ++argI)
@@ -173,7 +175,9 @@ int main(int argc, char *argv[])
         std::cerr << "-gpu must be specified before pipeline argument" << std::endl;
         return -1;
       }
+#if defined(LIBFREENECT2_WITH_OPENCL_SUPPORT) || defined(LIBFREENECT2_WITH_CUDA_SUPPORT)
       deviceId = atoi(argv[argI] + 5);
+#endif
     }
     else if(arg == "cpu")
     {

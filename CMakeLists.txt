@@ -1,4 +1,4 @@
-CMAKE_MINIMUM_REQUIRED(VERSION 3.5)
+CMAKE_MINIMUM_REQUIRED(VERSION 3.10)
 
 SET(PROJECT_VER_MAJOR 0)
 SET(PROJECT_VER_MINOR 2)
@@ -26,6 +26,10 @@ PROJECT(libfreenect2)
 
 IF(POLICY CMP0042)
   cmake_policy(SET CMP0042 NEW)
+ENDIF()
+# Keep linking the legacy libGL (OPENGL_gl_LIBRARY) rather than GLVND.
+IF(NOT DEFINED OpenGL_GL_PREFERENCE)
+  SET(OpenGL_GL_PREFERENCE LEGACY)
 ENDIF()
 
 SET(MY_DIR ${libfreenect2_SOURCE_DIR})
@@ -504,6 +508,15 @@ IF(BUILD_OPENNI2_DRIVER)
       VERBATIM
     )
   ENDIF()
+ENDIF()
+
+IF(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  OPTION(BUILD_KINECT_WEBCAM "Build kinect_webcam (Kinect as a v4l2loopback webcam)" ON)
+ENDIF()
+SET(HAVE_kinect_webcam disabled)
+IF(BUILD_KINECT_WEBCAM)
+  SET(HAVE_kinect_webcam yes)
+  ADD_SUBDIRECTORY(${MY_DIR}/examples/kinect_webcam)
 ENDIF()
 
 OPTION(BUILD_STREAMER_RECORDER "Build streamer_recorder" OFF)
