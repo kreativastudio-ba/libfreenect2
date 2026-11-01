@@ -147,15 +147,16 @@ void DepthPacketStreamParser::onDataReceived(unsigned char* buffer, size_t in_le
 
         Buffer &fb = *packet_.memory;
 
-        // set the bit corresponding to the subsequence number to 1
-        current_subsequence_ |= 1 << footer->subsequence;
-
-        if(footer->subsequence * footer->length > fb.capacity)
+        // the subpacket must fit entirely: a corrupt subsequence number would write past the buffer
+        if((size_t(footer->subsequence) + 1) * footer->length > fb.capacity)
         {
           LOG_DEBUG << "front buffer too short! subsequence number is " << footer->subsequence;
         }
         else
         {
+          // set the bit corresponding to the subsequence number to 1
+          current_subsequence_ |= 1u << footer->subsequence;
+
           memcpy(fb.data + (footer->subsequence * footer->length), wb.data + (wb.length - footer->length), footer->length);
         }
       }
