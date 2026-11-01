@@ -115,16 +115,20 @@ static void testPlacement()
   Body body;
   for (int i = 0; i < 30; ++i)
     sk.update(kp, 2.5f, 1 / 30.0f, true, false, body);
-  struct { int joint, kp; } direct[] = {{JointType_ShoulderLeft, KP_LSHOULDER}, {JointType_ElbowRight, KP_RELBOW},
-                                        {JointType_WristLeft, KP_LWRIST}, {JointType_KneeRight, KP_RKNEE},
-                                        {JointType_AnkleLeft, KP_LANKLE}, {JointType_HipRight, KP_RHIP}};
+  // Expected: the keypoints, except that shoulders sit 2 cm further out and hips 6 cm lower, 4.5 cm deeper and 1.5 cm
+  // further in than the landmarks (the corrections measured on the synthetic data); the person faces the sensor.
+  struct { int joint, kp; float dx, dy, dz; } direct[] = {
+    {JointType_ShoulderLeft, KP_LSHOULDER, -0.02f, 0, 0}, {JointType_ElbowRight, KP_RELBOW, 0, 0, 0},
+    {JointType_WristLeft, KP_LWRIST, 0, 0, 0}, {JointType_KneeRight, KP_RKNEE, 0, 0, 0},
+    {JointType_AnkleLeft, KP_LANKLE, 0, 0, 0}, {JointType_HipRight, KP_RHIP, -0.015f, -0.06f, 0.045f}};
   for (size_t i = 0; i < sizeof(direct) / sizeof(direct[0]); ++i)
   {
-    float d = dist(body.joints[direct[i].joint], pt[direct[i].kp]);
+    P want = {pt[direct[i].kp].x + direct[i].dx, pt[direct[i].kp].y + direct[i].dy, pt[direct[i].kp].z + direct[i].dz};
+    float d = dist(body.joints[direct[i].joint], want);
     CHECK(d < 0.02f, "joint %d is %.3f m off", direct[i].joint, d);
     CHECK(body.joints[direct[i].joint].state == TrackingState_Tracked, "joint %d not tracked", direct[i].joint);
   }
-  P mid = {0, 0.45f, 2.5f};
+  P mid = {0, 0.45f + 0.055f, 2.5f + 0.02f};
   CHECK(dist(body.joints[JointType_SpineShoulder], mid) < 0.02f, "SpineShoulder off");
   CHECK(std::fabs(sk.boneLength(Skeleton::UpperArm) - 0.2862f) < 0.01f, "upper arm learned %.3f", sk.boneLength(Skeleton::UpperArm));
   CHECK(body.handLeftState == HandState_Open && body.handRightState == HandState_Open, "hands not open: %d %d",

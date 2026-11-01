@@ -90,25 +90,30 @@ double msSince(std::chrono::steady_clock::time_point t0)
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-/** ONNX Runtime through its C API, loaded at runtime. One session, inputs [N,3,H,W] float, outputs simcc_x/simcc_y. */
+/** ONNX Runtime through its C API, loaded at runtime. Inputs [N,3,H,W] float, outputs simcc_x/simcc_y.
+ * On the GPU there is one session per batch size (1, 2, 4, 6, 12) and batches are padded up to the next one: the CUDA
+ * provider plans its convolutions again whenever the input shape changes, which costs half a second, so each session
+ * must only ever see one shape. */
 class Network
 {
 public:
   const OrtApi *api;
   OrtEnv *env;
-  OrtSession *session;
+  std::vector<OrtSession *> sessions;
+  std::vector<int> batches; // batch size of each session; 0 = any (CPU)
   OrtMemoryInfo *mem;
   int inW, inH; // network input size
   std::string status;
 
-  Network(): api(0), env(0), session(0), mem(0), inW(0), inH(0) {}
+  Network(): api(0), env(0), mem(0), inW(0), inH(0) {}
 
   ~Network()
   {
     // The library itself stays loaded: unloading ONNX Runtime with CUDA state alive is not safe.
     if (!api)
       return;
-    if (session) api->ReleaseSession(session);
+    for (size_t i = 0; i < sessions.size(); ++i)
+      api->ReleaseSession(sessions[i]);
     if (mem) api->ReleaseMemoryInfo(mem);
     if (env) api->ReleaseEnv(env);
   }
@@ -152,8 +157,24 @@ public:
     return out;
   }
 
-  void run(const float *input, int n, std::vector<float> &sx, std::vector<float> &sy, int &kx, int &ky)
+  /** Batch size actually run for n crops; the input must have room for that many (padding is zeroed). */
+  int padded(int n) const
   {
+    for (size_t i = 0; i < batches.size(); ++i)
+      if (batches[i] == 0 || batches[i] >= n)
+        return batches[i] ? batches[i] : n;
+    return n;
+  }
+
+  void run(float *input, int n, std::vector<float> &sx, std::vector<float> &sy, int &kx, int &ky)
+  {
+    size_t s = 0;
+    while (s + 1 < sessions.size() && batches[s] && batches[s] < n)
+      ++s;
+    OrtSession *session = sessions[s];
+    int b = padded(n);
+    std::fill(input + (size_t)n * 3 * inH * inW, input + (size_t)b * 3 * inH * inW, 0.0f);
+    n = b;
     int64_t shape[] = {n, 3, inH, inW};
     OrtValue *in = 0;
     check(api->CreateTensorWithDataAsOrtValue(mem, (void *)input, sizeof(float) * n * 3 * inH * inW, shape, 4,
@@ -186,7 +207,7 @@ public:
     check(st);
   }
 
-  void load(const PoseJointEstimator::Config &config)
+  void load(const PoseJointEstimator::Config &config, int maxCrops)
   {
     std::string ort = pick("LIBFREENECT2_ONNXRUNTIME", config.onnxruntime, BODY_POSE_DEFAULT_ORT);
     std::string model = pick("LIBFREENECT2_POSE_MODEL", config.model, BODY_POSE_DEFAULT_MODEL);
@@ -224,23 +245,32 @@ public:
         fp16.insert(dot, "-fp16");
       try
       {
-        session = makeSession(access(fp16.c_str(), R_OK) == 0 ? fp16 : model, true);
+        const int sizes[] = {1, 2, 4, 6, 12};
+        for (int i = 0; i < 5 && (i == 0 || sizes[i - 1] < maxCrops); ++i)
+        {
+          sessions.push_back(makeSession(access(fp16.c_str(), R_OK) == 0 ? fp16 : model, true));
+          batches.push_back(sizes[i]);
+        }
         readInputSize();
-        // cuDNN is loaded at the first run: only a run shows that CUDA really works.
-        std::vector<float> zero((size_t)3 * inW * inH, 0), sx, sy;
+        // A first run plans each session's convolutions, and only a run shows that CUDA really works (cuDNN is
+        // loaded then).
+        std::vector<float> zero((size_t)3 * inW * inH * batches.back(), 0), sx, sy;
         int kx, ky;
-        run(&zero[0], 1, sx, sy, kx, ky);
+        for (size_t i = 0; i < batches.size(); ++i)
+          run(&zero[0], batches[i], sx, sy, kx, ky);
         status = std::string("CUDA") + (access(fp16.c_str(), R_OK) == 0 ? " FP16" : "");
         return;
       }
       catch (const std::exception &e)
       {
-        if (session)
-          api->ReleaseSession(session), session = 0;
+        for (size_t i = 0; i < sessions.size(); ++i)
+          api->ReleaseSession(sessions[i]);
+        sessions.clear(), batches.clear();
         why = e.what();
       }
     }
-    session = makeSession(model, false);
+    sessions.push_back(makeSession(model, false));
+    batches.push_back(0);
     readInputSize();
     status = "CPU (CUDA: " + why + ")";
   }
@@ -248,7 +278,7 @@ public:
   void readInputSize()
   {
     OrtTypeInfo *ti = 0;
-    check(api->SessionGetInputTypeInfo(session, 0, &ti));
+    check(api->SessionGetInputTypeInfo(sessions[0], 0, &ti));
     const OrtTensorTypeAndShapeInfo *info = 0;
     int64_t dims[4] = {0, 0, 0, 0};
     size_t n = 0;
@@ -288,16 +318,6 @@ void cropFromBox(Crop &c, float x0, float y0, float x1, float y1, int inW, int i
   c.oy = cy - h * 0.5f;
 }
 
-float bilinear(const float *img, float x, float y)
-{
-  if (x < 0 || y < 0 || x > W - 1 || y > H - 1)
-    return 0;
-  int x0 = std::min((int)x, W - 2), y0 = std::min((int)y, H - 2);
-  float tx = x - x0, ty = y - y0;
-  const float *p = img + y0 * W + x0;
-  return (p[0] * (1 - tx) + p[1] * tx) * (1 - ty) + (p[W] * (1 - tx) + p[W + 1] * tx) * ty;
-}
-
 // SimCC decoding: the best bin with a parabola through its neighbours; confidence = the smaller of the two peaks.
 float peak(const float *v, int n, float &val)
 {
@@ -325,15 +345,17 @@ public:
   std::map<uint64_t, Skeleton> people;
   std::map<uint64_t, std::vector<float> > lastBox; // previous keypoint extent per person, raw depth pixels
   uint32_t lastTimestamp;
-  std::vector<float> input, sx, sy, logIr;
+  std::vector<float> input, sx, sy, logLut;
   std::vector<Crop> crops;
 
-  PoseJointEstimatorImpl(const PoseJointEstimator::Config &c): config(c), ready(false), lastTimestamp(0)
+  PoseJointEstimatorImpl(const PoseJointEstimator::Config &c): config(c), ready(false), lastTimestamp(0), logLut(65537)
   {
+    for (size_t i = 0; i < logLut.size(); ++i)
+      logLut[i] = std::log1p((float)i);
     memset(&timing, 0, sizeof(timing));
     try
     {
-      net.load(c);
+      net.load(c, c.source == PoseJointEstimator::Source_Ir || c.source == PoseJointEstimator::Source_Color ? BODY_COUNT : 2 * BODY_COUNT);
       ready = true;
     }
     catch (const std::exception &e)
@@ -342,47 +364,62 @@ public:
     }
   }
 
-  void prepareIr(Crop &c, const float *ir, const unsigned char *index, const Body &b);
-  bool prepareColor(Crop &c, const BodyEstimatorInput &in, const Body &b);
+  float logOf(float v) const { return logLut[(int)std::min(std::max(v, 0.0f), 65536.0f)]; } // IR is 0..65535
+  void prepareIr(Crop &c, float *dst, const float *ir, const unsigned char *index, const Body &b) const;
+  bool prepareColor(Crop &c, float *dst, const BodyEstimatorInput &in, const Body &b) const;
   void decode(const Crop &c, int n, int kx, int ky, Keypoint *kp);
   void refineColor(const Crop &c, const BodyEstimatorInput &in, Keypoint *kp);
   void lift(const BodyEstimatorInput &in, int slot, Keypoint *kp);
   void estimate(const BodyEstimatorInput &in, BodyFrame &frame);
 };
 
-void PoseJointEstimatorImpl::prepareIr(Crop &c, const float *ir, const unsigned char *index, const Body &b)
+void PoseJointEstimatorImpl::prepareIr(Crop &c, float *dst, const float *ir, const unsigned char *index, const Body &b) const
 {
   // Tone mapping: log amplitude, stretched between robust percentiles of this person's pixels, so near and far people
   // (IR falls off with distance squared) both look like an evenly lit grayscale photo.
-  std::vector<float> &v = logIr;
-  v.clear();
-  for (int y = b.boxTop; y <= b.boxBottom; y += 2)
-    for (int x = b.boxLeft; x <= b.boxRight; x += 2)
+  std::vector<float> v;
+  v.reserve(8192);
+  int step = (b.boxRight - b.boxLeft + 1) * (b.boxBottom - b.boxTop + 1) > 40000 ? 3 : 2;
+  for (int y = b.boxTop; y <= b.boxBottom; y += step)
+    for (int x = b.boxLeft; x <= b.boxRight; x += step)
       if (index[y * W + x] == c.slot)
-        v.push_back(std::log1p(std::max(ir[y * W + x], 0.0f)));
+        v.push_back(logOf(ir[y * W + x]));
   if (v.size() < 16)
     c.lo = 0, c.hi = std::log1p(65535.0f);
   else
   {
     std::nth_element(v.begin(), v.begin() + v.size() / 100, v.end());
     c.lo = v[v.size() / 100];
-    std::nth_element(v.begin(), v.begin() + v.size() * 995 / 1000, v.end());
+    std::nth_element(v.begin() + v.size() / 100, v.begin() + v.size() * 995 / 1000, v.end());
     c.hi = std::max(v[v.size() * 995 / 1000], c.lo + 0.5f);
   }
-  float *dst = &input[crops.size() * 3 * net.inW * net.inH];
   int plane = net.inW * net.inH;
   float scale = 255 / (c.hi - c.lo);
+  std::vector<float> row(net.inW); // one row of grey values
   for (int j = 0; j < net.inH; ++j)
   {
     float y = c.oy + (j + 0.5f) * c.s - 0.5f;
+    bool rowIn = y >= 0 && y <= H - 1;
+    int y0 = rowIn ? std::min((int)y, H - 2) : 0;
+    float ty = y - y0;
+    const float *r0 = ir + y0 * W, *r1 = r0 + W;
     for (int i = 0; i < net.inW; ++i)
     {
-      float x = W - 1 - (c.ox + (i + 0.5f) * c.s - 0.5f);
-      float g = 0;
-      if (x >= 0 && y >= 0 && x <= W - 1 && y <= H - 1)
-        g = std::min(255.0f, std::max(0.0f, (std::log1p(std::max(bilinear(ir, x, y), 0.0f)) - c.lo) * scale));
-      for (int ch = 0; ch < 3; ++ch)
-        dst[ch * plane + j * net.inW + i] = (g - MEAN[ch]) / STDDEV[ch];
+      float x = W - 1 - (c.ox + (i + 0.5f) * c.s - 0.5f), g = 0;
+      if (rowIn && x >= 0 && x <= W - 1)
+      {
+        int x0 = std::min((int)x, W - 2);
+        float tx = x - x0;
+        float a = r0[x0] + (r0[x0 + 1] - r0[x0]) * tx, b2 = r1[x0] + (r1[x0 + 1] - r1[x0]) * tx;
+        g = std::min(255.0f, std::max(0.0f, (logOf(a + (b2 - a) * ty) - c.lo) * scale));
+      }
+      row[i] = g;
+    }
+    for (int ch = 0; ch < 3; ++ch)
+    {
+      float *o = dst + ch * plane + j * net.inW, m = MEAN[ch], k = 1 / STDDEV[ch];
+      for (int i = 0; i < net.inW; ++i)
+        o[i] = (row[i] - m) * k;
     }
   }
 }
@@ -399,7 +436,7 @@ static bool colorOf(const BodyEstimatorInput &in, int x, int y, float &cx, float
   return c.x >= 0;
 }
 
-bool PoseJointEstimatorImpl::prepareColor(Crop &c, const BodyEstimatorInput &in, const Body &b)
+bool PoseJointEstimatorImpl::prepareColor(Crop &c, float *dst, const BodyEstimatorInput &in, const Body &b) const
 {
   // Fit depth pixel -> colour pixel for this person (an affine map is exact for a plane; people are close to one).
   double ata[3][3] = {{0}}, atx[3] = {0}, aty[3] = {0};
@@ -449,7 +486,6 @@ bool PoseJointEstimatorImpl::prepareColor(Crop &c, const BodyEstimatorInput &in,
     }
   }
   c.lo = (float)(lum / n); // mean brightness, for Source_Auto
-  float *dst = &input[crops.size() * 3 * net.inW * net.inH];
   int plane = net.inW * net.inH;
   for (int j = 0; j < net.inH; ++j)
   {
@@ -582,7 +618,7 @@ void PoseJointEstimatorImpl::estimate(const BodyEstimatorInput &in, BodyFrame &f
 
   crops.clear();
   size_t per = (size_t)3 * net.inW * net.inH;
-  input.resize(per * BODY_COUNT * 2);
+  input.resize(per * net.padded(BODY_COUNT * 2));
   for (int b = 0; b < BODY_COUNT; ++b)
   {
     const Body &body = frame.bodies[b];
@@ -600,19 +636,56 @@ void PoseJointEstimatorImpl::estimate(const BodyEstimatorInput &in, BodyFrame &f
     c.slot = b;
     // Crop geometry in the true (mirrored back) view.
     cropFromBox(c, W - 1 - x1, y0, W - 1 - x0, y1, net.inW, net.inH);
+    c.color = false;
     if (useIr)
-    {
-      c.color = false;
-      prepareIr(c, (const float *)in.ir->data, in.bodyIndex, body);
       crops.push_back(c);
-    }
+    c.color = true;
     if (useColor)
-    {
-      c.color = true;
-      if (prepareColor(c, in, body) && !(source == PoseJointEstimator::Source_Auto && c.lo < 40))
-        crops.push_back(c);
-    }
+      crops.push_back(c);
   }
+  // Crops are prepared in parallel, each into its slice of the batch; colour crops that fail (no depth to map with,
+  // or too dark for Source_Auto) are dropped afterwards.
+  std::vector<char> ok(crops.size(), 1);
+  std::vector<std::thread> workers;
+  for (size_t i = 0; i < crops.size(); ++i)
+  {
+    struct Task
+    {
+      const PoseJointEstimatorImpl *self;
+      Crop *c;
+      float *dst;
+      const BodyEstimatorInput *in;
+      const Body *body;
+      char *ok;
+      bool autoSource;
+      void operator()() const
+      {
+        if (!c->color)
+          self->prepareIr(*c, dst, (const float *)in->ir->data, in->bodyIndex, *body);
+        else
+          *ok = self->prepareColor(*c, dst, *in, *body) && !(autoSource && c->lo < 40);
+      }
+    } task = {this, &crops[i], &input[i * per], &in, &frame.bodies[crops[i].slot], &ok[i],
+              source == PoseJointEstimator::Source_Auto};
+    if (i + 1 < crops.size())
+      workers.push_back(std::thread(task));
+    else
+      task();
+  }
+  for (size_t i = 0; i < workers.size(); ++i)
+    workers[i].join();
+  size_t n = 0;
+  for (size_t i = 0; i < crops.size(); ++i)
+    if (ok[i])
+    {
+      if (n != i)
+      {
+        crops[n] = crops[i];
+        std::copy(input.begin() + i * per, input.begin() + (i + 1) * per, input.begin() + n * per);
+      }
+      ++n;
+    }
+  crops.resize(n);
   timing.prepare = (float)msSince(t0);
   timing.crops = (int)crops.size();
   timing.network = timing.skeleton = 0;

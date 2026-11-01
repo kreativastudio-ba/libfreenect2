@@ -1,9 +1,11 @@
 # PoseJointEstimator (body_pose.h): the RTMW whole-body pose network run with ONNX Runtime.
 # Nothing here is linked: ONNX Runtime is dlopen'ed at runtime, so only its C API headers are needed to build (three
 # files, MIT). The model (Apache-2.0) and, unless BODY_POSE_ORT is given, ONNX Runtime itself are downloaded and
-# checked against SHA256; neither is committed. See doc/body_pose.md.
+# checked against SHA256; neither is committed.
 OPTION(BODY_POSE_DOWNLOAD "Download the pose model and ONNX Runtime (else give BODY_POSE_ORT and set LIBFREENECT2_POSE_MODEL at runtime)" ON)
-SET(BODY_POSE_MODEL_SIZE "l" CACHE STRING "RTMW model: l (more accurate, default) or m (faster)")
+# m meets 10 ms for six people on an RTX 3060 (FP16); l is a little more accurate (synthetic test: 75 vs 78 mm mean
+# error of visible joints) and takes about 13 ms for six.
+SET(BODY_POSE_MODEL_SIZE "m" CACHE STRING "RTMW model: m (default, faster) or l (more accurate)")
 SET(BODY_POSE_ORT "" CACHE FILEPATH "Existing libonnxruntime.so (1.20 or newer, CUDA 12 build for the GPU) instead of downloading one")
 SET(BODY_POSE_PYTHON "" CACHE FILEPATH "Python with the onnx and onnxconverter_common modules, to make the FP16 model (default: python3 if it has them)")
 
@@ -28,7 +30,7 @@ FOREACH(h onnxruntime_c_api.h:43d584f596ef66820421317df32a79a95fc1d39ee46cb3971a
   ENDIF()
 ENDFOREACH()
 
-IF(BODY_POSE_MODEL_SIZE STREQUAL "m")
+IF(NOT BODY_POSE_MODEL_SIZE STREQUAL "l")
   # RTMW-m 256x192 (distilled from RTMW-l), COCO-WholeBody AP 58.2.
   SET(MODEL_URL https://download.openmmlab.com/mmpose/v1/projects/rtmw/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122.zip)
   SET(MODEL_SHA256 a6d08a575c9d8b8da7ce6c13e1c7341047fca35594a6d35de04b739eba51139c)
@@ -108,9 +110,11 @@ ELSE()
   SET(ORT_DEFAULT "${ORT_LIB}")
 ENDIF()
 
-IF(EXISTS ${MODEL_DIR}/${MODEL_NAME})
-  INSTALL(DIRECTORY ${MODEL_DIR}/ DESTINATION ${MODEL_INSTALL_DIR})
-ENDIF()
+FOREACH(f ${MODEL_NAME} ${MODEL_FP16} RTMW-LICENSE-Apache-2.0.txt)
+  IF(EXISTS ${MODEL_DIR}/${f})
+    INSTALL(FILES ${MODEL_DIR}/${f} DESTINATION ${MODEL_INSTALL_DIR})
+  ENDIF()
+ENDFOREACH()
 
 TARGET_SOURCES(freenect2_body PRIVATE ${CMAKE_CURRENT_LIST_DIR}/pose_estimator.cpp ${CMAKE_CURRENT_LIST_DIR}/pose_skeleton.cpp)
 TARGET_INCLUDE_DIRECTORIES(freenect2_body SYSTEM PRIVATE ${ORT_INC})

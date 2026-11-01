@@ -42,6 +42,8 @@ const float PI = 3.14159265f;
 const float TRACKED_CONF = 0.5f;  // network confidence for Tracked
 const float INFERRED_CONF = 0.2f; // ... for Inferred; below that NotTracked
 const size_t MAX_SAMPLES = 120;   // bone length measurements kept per bone (4 s)
+const float SPINE_MID = 0.38f;     // SpineMid between SpineBase (0) and SpineShoulder (1)
+const float NECK = 0.23f;         // Neck between SpineShoulder (0) and Head (1)
 
 // Bone lengths of a 1.75 m adult in metres (shoulder->elbow, ...), the prior until a person's own are measured.
 const float DEFAULT_LENGTH[Skeleton::BONE_COUNT] = {0.29f, 0.25f, 0.07f, 0.42f, 0.41f, 0.13f, 0.18f, 0.09f, 0.50f, 0.30f};
@@ -479,6 +481,22 @@ void Skeleton::update(const Keypoint *kp, float fallbackZ, float dt, bool filter
   Est head = combine(kp, headIdx, 5, 0.08f);
   placeRoot(head, sh[0].p.z * 0.5f + sh[1].p.z * 0.5f);
 
+  // The network finds surface landmarks as people annotate them (COCO); the SDK's joints are joint centres. These
+  // offsets, in the person's own frame, are the mean differences measured on the synthetic ground truth (body/synth).
+  V3 right = sh[1].p - sh[0].p, up = (sh[0].p + sh[1].p) * 0.5f - (hip[0].p + hip[1].p) * 0.5f;
+  if (len(right) < 0.05f)
+    right = v3(1, 0, 0);
+  right = right * (1 / len(right));
+  if (std::min(hip[0].conf, hip[1].conf) < INFERRED_CONF || len(up) < 0.1f)
+    up = v3(0, 1, 0);
+  up = orthoX(up, right, v3(0, 1, 0));
+  V3 back = cross(right, up);
+  sh[0].p = sh[0].p - right * 0.02f;
+  sh[1].p = sh[1].p + right * 0.02f;
+  hip[0].p = hip[0].p + up * -0.06f + back * 0.045f + right * 0.015f;
+  hip[1].p = hip[1].p + up * -0.06f + back * 0.045f - right * 0.015f;
+  head.p = head.p + up * 0.045f;
+
   // Limbs, outward from the torso.
   Est elbow[2], wrist[2], hand[2], tip[2], thumb[2], knee[2], ankle[2], foot[2];
   for (int s = 0; s < 2; ++s)
@@ -529,14 +547,17 @@ void Skeleton::update(const Keypoint *kp, float fallbackZ, float dt, bool filter
     addSample(Torso, len((sh[0].p + sh[1].p) * 0.5f - (hip[0].p + hip[1].p) * 0.5f));
 
   // The 25 SDK joints. The spine is interpolated between the shoulder and hip centres.
+  // The spine: SpineShoulder at the base of the neck, above and behind the shoulder centre; SpineMid and Neck on the
+  // lines between, where the synthetic ground truth puts them.
   Est spineShoulder = derived(sh[0], sh[1], 0.5f);
+  spineShoulder.p = spineShoulder.p + up * 0.055f + back * 0.02f;
   Est spineBase = derived(hip[0], hip[1], 0.5f);
   Est out[JointType_Count];
   out[JointType_SpineBase] = spineBase;
-  out[JointType_SpineMid] = derived(spineBase, spineShoulder, 0.5f);
+  out[JointType_SpineMid] = derived(spineBase, spineShoulder, SPINE_MID);
   out[JointType_SpineShoulder] = spineShoulder;
   out[JointType_Head] = head;
-  out[JointType_Neck] = derived(spineShoulder, head, 0.4f);
+  out[JointType_Neck] = derived(spineShoulder, head, NECK);
   for (int s = 0; s < 2; ++s)
   {
     int o = s ? 4 : 0, legs = s ? 4 : 0;
@@ -642,8 +663,8 @@ HandState classifyHand(const Keypoint *h, float minConf, TrackingConfidence &con
     const Keypoint &w = h[0], &pip = h[6 + 4 * f], &tip = h[8 + 4 * f];
     float dp = std::hypot(pip.u - w.u, pip.v - w.v), dt = std::hypot(tip.u - w.u, tip.v - w.v);
     float q = dp > 1e-3f ? dt / dp : 1;
-    ext[f] = q > 1.1f;
-    margin = std::min(margin, std::fabs(q - 1.1f));
+    ext[f] = q > 1.15f;
+    margin = std::min(margin, std::fabs(q - 1.15f));
   }
   int n = ext[0] + ext[1] + ext[2] + ext[3];
   if (mean >= 0.5f && margin > 0.08f)
