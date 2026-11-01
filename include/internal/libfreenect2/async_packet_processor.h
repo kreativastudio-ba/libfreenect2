@@ -59,7 +59,11 @@ public:
 
   virtual ~AsyncPacketProcessor()
   {
-    shutdown_ = true;
+    {
+      // set under the lock, or the worker can miss the notification and join() hangs
+      libfreenect2::lock_guard l(packet_mutex_);
+      shutdown_ = true;
+    }
     packet_condition_.notify_one();
 
     thread_.join();
@@ -67,15 +71,18 @@ public:
 
   virtual bool ready()
   {
-    // try to aquire lock, if we succeed the background thread is waiting on packet_condition_
+    // try to aquire lock, if we succeed the background thread is not processing
     bool locked = packet_mutex_.try_lock();
+    bool idle = false;
 
     if(locked)
     {
+      // a packet handed over but not yet picked up still owns its buffer
+      idle = !current_packet_available_;
       packet_mutex_.unlock();
     }
 
-    return locked;
+    return idle;
   }
 
   virtual bool good()
@@ -130,9 +137,11 @@ private:
 
     while(!shutdown_)
     {
-      WAIT_CONDITION(packet_condition_, packet_mutex_, l);
+      // a packet may have arrived before this thread started waiting
+      if(!current_packet_available_)
+        WAIT_CONDITION(packet_condition_, packet_mutex_, l);
 
-      if(current_packet_available_)
+      if(!shutdown_ && current_packet_available_)
       {
         // invoke process impl
         if (processor_->good())
