@@ -1064,6 +1064,12 @@ bool Freenect2DeviceImpl::close()
   if(pipeline_->getDepthPacketProcessor() != 0)
     pipeline_->getDepthPacketProcessor()->setFrameListener(0);
 
+  // a frame still being decoded must not reach a listener after close() returns
+  if(pipeline_->getRgbPacketParser() != 0)
+    pipeline_->getRgbPacketParser()->waitForProcessing();
+  if(pipeline_->getIrPacketParser() != 0)
+    pipeline_->getIrPacketParser()->waitForProcessing();
+
   if(has_usb_interfaces_)
   {
     LOG_INFO << "releasing usb interfaces...";

@@ -44,6 +44,9 @@ public:
    * @param n Size of the new data.
    */
   virtual void onDataReceived(unsigned char *buffer, size_t n) = 0;
+
+  /** Block until the data handed on so far has been fully processed. */
+  virtual void waitForProcessing() {}
 };
 
 } // namespace libfreenect2
