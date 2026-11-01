@@ -29,6 +29,7 @@
 #include <libfreenect2/config.h>
 #include <libfreenect2/rgb_packet_stream_parser.h>
 #include <libfreenect2/logging.h>
+#include <libfreenect2/threading.h>
 #include <memory.h>
 
 namespace libfreenect2
@@ -173,6 +174,13 @@ void RgbPacketStreamParser::onDataReceived(unsigned char* buffer, size_t length)
       packet_.memory->length = 0;
     }
   }
+}
+
+void RgbPacketStreamParser::waitForProcessing()
+{
+  // ready() stays false while the processor works on, or has yet to pick up, a packet
+  while(!processor_->ready())
+    this_thread::sleep_for(chrono::milliseconds(1));
 }
 
 } /* namespace libfreenect2 */

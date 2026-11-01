@@ -506,6 +506,10 @@ void filterPixelStage2(const float* __restrict__ depth, const float* __restrict_
 #define CHECK_CUDA(expr) do { cudaError_t err = (expr); if (err != cudaSuccess) { LOG_ERROR << #expr ": " << cudaGetErrorString(err); return false; } } while(0)
 #define CALL_CUDA(expr) do { cudaError_t err = (expr); if (err != cudaSuccess) { LOG_ERROR << #expr ": " << cudaGetErrorString(err); } } while(0)
 
+// Host-only headers below the CHECK_CUDA line: the CudaRtc pipeline compiles only what precedes it.
+#include <algorithm>
+#include <vector>
+
 namespace libfreenect2
 {
 
@@ -918,8 +922,15 @@ void CudaDepthPacketProcessor::loadP0TablesFromCommandResponse(unsigned char *bu
 
 void CudaDepthPacketProcessor::loadXZTables(const float *xtable, const float *ztable)
 {
-  cudaMemcpy(impl_->d_xtable, xtable, impl_->d_xtable_size, cudaMemcpyHostToDevice);
-  cudaMemcpy(impl_->d_ztable, ztable, impl_->d_ztable_size, cudaMemcpyHostToDevice);
+  // The kernels index rows top-down, the tables bottom-up as the CPU and OpenGL processors read them.
+  std::vector<float> x(TABLE_SIZE), z(TABLE_SIZE);
+  for (size_t r = 0; r < 424; ++r)
+  {
+    std::copy(xtable + (423 - r) * 512, xtable + (424 - r) * 512, &x[r * 512]);
+    std::copy(ztable + (423 - r) * 512, ztable + (424 - r) * 512, &z[r * 512]);
+  }
+  cudaMemcpy(impl_->d_xtable, &x[0], impl_->d_xtable_size, cudaMemcpyHostToDevice);
+  cudaMemcpy(impl_->d_ztable, &z[0], impl_->d_ztable_size, cudaMemcpyHostToDevice);
 }
 
 void CudaDepthPacketProcessor::loadLookupTable(const short *lut)

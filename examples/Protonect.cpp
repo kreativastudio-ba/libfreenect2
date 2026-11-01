@@ -380,6 +380,7 @@ int main(int argc, char *argv[])
   viewer_enabled = false;
 #endif
 
+  int ret = 0;
 /// [loop start]
   while(!protonect_shutdown && (framemax == (size_t)-1 || framecount < framemax))
   {
@@ -394,7 +395,8 @@ int main(int argc, char *argv[])
     if (!listener.waitForNewFrame(frames, 10*1000)) // 10 sconds
     {
       std::cout << "timeout!" << std::endl;
-      return -1;
+      ret = -1;
+      break; // stop and close the device before the listener goes out of scope
     }
     libfreenect2::Frame *rgb = frames[libfreenect2::Frame::Color];
     libfreenect2::Frame *ir = frames[libfreenect2::Frame::Ir];
@@ -450,5 +452,5 @@ int main(int argc, char *argv[])
 
   delete registration;
 
-  return 0;
+  return ret;
 }

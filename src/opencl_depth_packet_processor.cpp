@@ -30,6 +30,8 @@
 #include <libfreenect2/resource.h>
 #include <libfreenect2/protocol/response.h>
 #include <libfreenect2/logging.h>
+#include <algorithm>
+#include <vector>
 
 #include <sstream>
 
@@ -768,7 +770,14 @@ void OpenCLDepthPacketProcessor::loadP0TablesFromCommandResponse(unsigned char *
 
 void OpenCLDepthPacketProcessor::loadXZTables(const float *xtable, const float *ztable)
 {
-  impl_->fill_xz_tables(xtable, ztable);
+  // The kernels index rows top-down, the tables bottom-up as the CPU and OpenGL processors read them.
+  std::vector<float> x(TABLE_SIZE), z(TABLE_SIZE);
+  for (size_t r = 0; r < 424; ++r)
+  {
+    std::copy(xtable + (423 - r) * 512, xtable + (424 - r) * 512, &x[r * 512]);
+    std::copy(ztable + (423 - r) * 512, ztable + (424 - r) * 512, &z[r * 512]);
+  }
+  impl_->fill_xz_tables(&x[0], &z[0]);
 }
 
 void OpenCLDepthPacketProcessor::loadLookupTable(const short *lut)

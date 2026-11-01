@@ -541,8 +541,6 @@ public:
             {
               unsigned char buffer[1024];
               r = libusb_get_string_descriptor_ascii(dev_handle, dev_desc.iSerialNumber, buffer, sizeof(buffer));
-              // keep the ref until determined not kinect
-              libusb_ref_device(dev);
               libusb_close(dev_handle);
 
               if(r > LIBUSB_SUCCESS)
@@ -558,7 +556,6 @@ public:
               }
               else
               {
-                libusb_unref_device(dev);
                 LOG_ERROR << "failed to get serial number of Kinect v2: " << PrintBusAndDevice(dev, r);
               }
             }
@@ -973,21 +970,23 @@ bool Freenect2DeviceImpl::startStreams(bool enable_rgb, bool enable_depth)
   command_tx_.execute(ReadData0x26Command(nextCommandSeq()), result);
   command_tx_.execute(ReadData0x26Command(nextCommandSeq()), result);
 */
+  // From here on transfers are in flight: on failure stop() must cancel them before close() frees them.
+  state_ = Streaming;
+
   if (enable_rgb)
   {
     LOG_INFO << "submitting rgb transfers...";
     rgb_transfer_pool_.enableSubmission();
-    if (!rgb_transfer_pool_.submit()) return false;
+    if (!rgb_transfer_pool_.submit()) { stop(); return false; }
   }
 
   if (enable_depth)
   {
     LOG_INFO << "submitting depth transfers...";
     ir_transfer_pool_.enableSubmission();
-    if (!ir_transfer_pool_.submit()) return false;
+    if (!ir_transfer_pool_.submit()) { stop(); return false; }
   }
 
-  state_ = Streaming;
   LOG_INFO << "started";
   return true;
 }
@@ -1072,6 +1071,12 @@ bool Freenect2DeviceImpl::close()
 
   if(pipeline_->getDepthPacketProcessor() != 0)
     pipeline_->getDepthPacketProcessor()->setFrameListener(0);
+
+  // a frame still being decoded must not reach a listener after close() returns
+  if(pipeline_->getRgbPacketParser() != 0)
+    pipeline_->getRgbPacketParser()->waitForProcessing();
+  if(pipeline_->getIrPacketParser() != 0)
+    pipeline_->getIrPacketParser()->waitForProcessing();
 
   if(has_usb_interfaces_)
   {

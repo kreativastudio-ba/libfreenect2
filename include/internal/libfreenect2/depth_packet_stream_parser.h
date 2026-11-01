@@ -66,6 +66,7 @@ public:
   void setPacketProcessor(libfreenect2::BaseDepthPacketProcessor *processor);
 
   virtual void onDataReceived(unsigned char* buffer, size_t length);
+  virtual void waitForProcessing();
 private:
   libfreenect2::BaseDepthPacketProcessor *processor_;
 
