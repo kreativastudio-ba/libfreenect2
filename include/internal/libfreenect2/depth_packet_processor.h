@@ -280,6 +280,35 @@ private:
 };
 #endif // LIBFREENECT2_WITH_CUDA_SUPPORT
 
+#ifdef LIBFREENECT2_WITH_CUDA_RTC_SUPPORT
+class CudaRtcDepthPacketProcessorImpl;
+
+/** CUDA depth processing compiled at runtime (NVRTC + driver API, loaded with dlopen; no CUDA toolkit needed).
+ * Runs the kernels of CudaDepthPacketProcessor, or of CudaKdeDepthPacketProcessor when kde is true.
+ */
+class CudaRtcDepthPacketProcessor : public DepthPacketProcessor
+{
+public:
+  CudaRtcDepthPacketProcessor(const int deviceId = -1, bool kde = false);
+  virtual ~CudaRtcDepthPacketProcessor();
+  virtual void setConfiguration(const libfreenect2::DepthPacketProcessor::Config &config);
+
+  virtual void loadP0TablesFromCommandResponse(unsigned char* buffer, size_t buffer_length);
+
+  virtual void loadXZTables(const float *xtable, const float *ztable);
+  virtual void loadLookupTable(const short *lut);
+
+  virtual bool good();
+  virtual const char *name();
+
+  virtual void process(const DepthPacket &packet);
+protected:
+  virtual Allocator *getAllocator();
+private:
+  CudaRtcDepthPacketProcessorImpl *impl_;
+};
+#endif // LIBFREENECT2_WITH_CUDA_RTC_SUPPORT
+
 class DumpDepthPacketProcessor : public DepthPacketProcessor
 {
  public:

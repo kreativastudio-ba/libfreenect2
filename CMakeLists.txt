@@ -41,6 +41,11 @@ OPTION(BUILD_OPENNI2_DRIVER "Build OpenNI2 driver" ON)
 OPTION(ENABLE_CXX11 "Enable C++11 support" OFF)
 OPTION(ENABLE_OPENCL "Enable OpenCL support" ON)
 OPTION(ENABLE_CUDA "Enable CUDA support" ON)
+SET(ENABLE_CUDA_RTC_DEFAULT OFF)
+IF(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  SET(ENABLE_CUDA_RTC_DEFAULT ON)
+ENDIF()
+OPTION(ENABLE_CUDA_RTC "Enable CUDA support compiled at runtime (NVRTC, no CUDA toolkit needed)" ${ENABLE_CUDA_RTC_DEFAULT})
 OPTION(ENABLE_OPENGL "Enable OpenGL support" ON)
 OPTION(ENABLE_VAAPI "Enable VA-API support" ON)
 OPTION(ENABLE_TEGRAJPEG "Enable Tegra HW JPEG support" ON)
@@ -389,6 +394,23 @@ IF(ENABLE_CUDA)
   ENDIF()
 ENDIF(ENABLE_CUDA)
 
+SET(HAVE_CUDA_RTC disabled)
+IF(ENABLE_CUDA_RTC)
+  SET(LIBFREENECT2_WITH_CUDA_RTC_SUPPORT 1)
+  SET(HAVE_CUDA_RTC yes)
+  LIST(APPEND SOURCES
+    src/cuda_rtc_depth_packet_processor.cpp
+  )
+  LIST(APPEND LIBRARIES
+    ${CMAKE_DL_LIBS}
+  )
+  # Device code is taken from the nvcc sources and compiled at runtime.
+  LIST(APPEND RESOURCES
+    src/cuda_depth_packet_processor.cu
+    src/cuda_kde_depth_packet_processor.cu
+  )
+ENDIF(ENABLE_CUDA_RTC)
+
 # RPATH handling for CUDA 8.0 libOpenCL.so conflict. See #804.
 IF(HAVE_OpenCL STREQUAL yes AND UNIX AND NOT APPLE)
   FILE(GLOB CUDA_ld_so_conf /etc/ld.so.conf.d/cuda*.conf)
@@ -460,6 +482,9 @@ IF(BUILD_EXAMPLES)
   SET(HAVE_Examples yes)
   MESSAGE(STATUS "Configurating examples")
   ADD_SUBDIRECTORY(${MY_DIR}/examples)
+  # Compares a depth pipeline with the CPU one on captured packets.
+  ADD_EXECUTABLE(depth_compare tools/depth_compare.cpp)
+  TARGET_LINK_LIBRARIES(depth_compare freenect2)
 ENDIF()
 
 SET(HAVE_OpenNI2 disabled)

@@ -185,6 +185,22 @@ CudaKdePacketPipeline::CudaKdePacketPipeline(const int deviceId) : deviceId(devi
 CudaPacketPipeline::~CudaPacketPipeline() { }
 #endif // LIBFREENECT2_WITH_CUDA_SUPPORT
 
+#ifdef LIBFREENECT2_WITH_CUDA_RTC_SUPPORT
+CudaRtcPacketPipeline::CudaRtcPacketPipeline(const int deviceId) : deviceId(deviceId)
+{
+  comp_->initialize(getDefaultRgbPacketProcessor(), new CudaRtcDepthPacketProcessor(deviceId, false));
+}
+
+CudaRtcPacketPipeline::~CudaRtcPacketPipeline() { }
+
+CudaRtcKdePacketPipeline::CudaRtcKdePacketPipeline(const int deviceId) : deviceId(deviceId)
+{
+  comp_->initialize(getDefaultRgbPacketProcessor(), new CudaRtcDepthPacketProcessor(deviceId, true));
+}
+
+CudaRtcKdePacketPipeline::~CudaRtcKdePacketPipeline() { }
+#endif // LIBFREENECT2_WITH_CUDA_RTC_SUPPORT
+
 DumpPacketPipeline::DumpPacketPipeline()
 {
   RgbPacketProcessor *rgb = new DumpRgbPacketProcessor();

@@ -167,6 +167,31 @@ public:
 };
 #endif // LIBFREENECT2_WITH_CUDA_SUPPORT
 
+#ifdef LIBFREENECT2_WITH_CUDA_RTC_SUPPORT
+/** Pipeline with CUDA depth processing that needs no CUDA toolkit: the kernels are compiled at runtime
+ * with NVRTC and run through the driver API, both loaded at runtime. NVRTC is looked up in
+ * $LIBFREENECT2_NVRTC, libnvrtc.so(.13/.12) on the library path, then /opt/resolve/libs/libnvrtc.so.12.
+ */
+class LIBFREENECT2_API CudaRtcPacketPipeline : public PacketPipeline
+{
+protected:
+  const int deviceId;
+public:
+  CudaRtcPacketPipeline(const int deviceId = -1);
+  virtual ~CudaRtcPacketPipeline();
+};
+
+/** Like CudaRtcPacketPipeline, with the KDE phase unwrapping of CudaKdePacketPipeline. */
+class LIBFREENECT2_API CudaRtcKdePacketPipeline : public PacketPipeline
+{
+protected:
+  const int deviceId;
+public:
+  CudaRtcKdePacketPipeline(const int deviceId = -1);
+  virtual ~CudaRtcKdePacketPipeline();
+};
+#endif // LIBFREENECT2_WITH_CUDA_RTC_SUPPORT
+
 ///@}
 } /* namespace libfreenect2 */
 #endif /* PACKET_PIPELINE_H_ */

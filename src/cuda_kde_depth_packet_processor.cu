@@ -206,7 +206,7 @@ void processPixelStage1(const short* __restrict__ lut11to16, const float* __rest
   int saturatedX = valid;
   int saturatedY = valid;
   int saturatedZ = valid;
-  int3 invalid_pixel = make_int3((int)(!valid));
+  int3 invalid_pixel = make_int3(-(int)(!valid)); // select() takes -1 as true
   const float3 p0 = make_float3(p0_table[i]);
 
   const float3 v0 = make_float3(decodePixelMeasurement(data, lut11to16, 0, x, y_in),
@@ -228,7 +228,7 @@ void processPixelStage1(const short* __restrict__ lut11to16, const float* __rest
   float3 b = select(make_float3(ab0.y, ab1.y, ab2.y), make_float3(0.0f), invalid_pixel);
   float3 n = sqrt(a * a + b * b);
 
-  int3 saturated = make_int3(saturatedX, saturatedY, saturatedZ);
+  int3 saturated = make_int3(-saturatedX, -saturatedY, -saturatedZ);
   a = select(a, make_float3(0.0f), saturated);
   b = select(b, make_float3(0.0f), saturated);
 
