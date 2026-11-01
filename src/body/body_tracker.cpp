@@ -211,9 +211,12 @@ DepthSpacePoint BodyTracker::cameraToDepth(const CameraSpacePoint &p) const
 ColorSpacePoint BodyTracker::cameraToColor(const CameraSpacePoint &p) const
 {
   ColorSpacePoint c = {-1, -1};
-  DepthSpacePoint d = cameraToDepth(p);
-  int x = (int)floorf(d.x + 0.5f), y = (int)floorf(d.y + 0.5f);
-  if (p.z > 0 && x >= 0 && x < W && y >= 0 && y < H)
+  if (!(p.z > 0))
+    return c;
+  // Registration::apply() takes undistorted depth pixel coordinates.
+  const Freenect2Device::IrCameraParams &ir = impl_->ir;
+  int x = (int)floorf(p.x / p.z * ir.fx + ir.cx + 0.5f), y = (int)floorf(-p.y / p.z * ir.fy + ir.cy + 0.5f);
+  if (x >= 0 && x < W && y >= 0 && y < H)
     impl_->registration.apply(x, y, p.z * 1000, c.x, c.y);
   return c;
 }

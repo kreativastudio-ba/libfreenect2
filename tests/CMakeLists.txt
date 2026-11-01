@@ -32,3 +32,11 @@ IF(TARGET Protonect)
   ADD_TEST(NAME protonect_replay COMMAND Protonect -replay ${RECORDING} cpu -noviewer -frames 1)
   SET_TESTS_PROPERTIES(protonect_replay PROPERTIES TIMEOUT 120)
 ENDIF()
+
+# The skeleton stage of the pose joint estimator (no network needed).
+IF(TARGET freenect2_body AND HAVE_BodyPose)
+  ADD_EXECUTABLE(body_pose_test body_pose_test.cpp ${MY_DIR}/src/body/pose_skeleton.cpp)
+  TARGET_INCLUDE_DIRECTORIES(body_pose_test PRIVATE ${MY_DIR}/src/body)
+  TARGET_LINK_LIBRARIES(body_pose_test freenect2_body)
+  ADD_TEST(NAME body_pose_skeleton COMMAND body_pose_test)
+ENDIF()

@@ -32,6 +32,7 @@ jobs:
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS=-Werror
+          -DBODY_POSE_DOWNLOAD=OFF
 
       - name: Build
         run: cmake --build build
