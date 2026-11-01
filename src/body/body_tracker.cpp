@@ -87,7 +87,7 @@ namespace
 
 // Tunables, metres and frames (30 Hz).
 const float FLOOR_TOL = 0.03f;          // RANSAC inlier distance
-const int FLOOR_RANSAC_EVERY = 30;      // look again for a lower floor
+const int FLOOR_RANSAC_EVERY = 30;      // look again for a lower floor (3x as often while there is none)
 const int FLOOR_KEEP = 90;              // keep a floor that is not seen (covered by people) this long
 const int BG_STABLE = 90;               // a pixel joins the background after this long outside reported bodies
 const int BG_UNCOVERED = 2;             // ... or this long if a body was there, nearer
@@ -225,7 +225,8 @@ public:
   std::vector<float> rays;   // per depth pixel: undistorted x/z, y/z (camera space, y up)
   std::vector<float> points; // per depth pixel: x, y, z; NaN = invalid
   std::vector<unsigned char> valid, cand, motion, index, prevIndex, hold;
-  std::vector<int> parent, label;
+  std::vector<int> parent, label, blobOf;
+  std::vector<float> rootArea;
   std::vector<float> ref, bg, prevZ, bodyZ; // running depth, background, last frame, last depth inside a body
   std::vector<uint16_t> still, outside, trackMap, prevTrackMap; // frames unchanged / outside bodies
   std::vector<int> samples;
@@ -245,7 +246,7 @@ public:
   BodyTrackerImpl(const Freenect2Device::IrCameraParams &ir, const Freenect2Device::ColorCameraParams &color,
                   const BodyTracker::Config &config):
     ir(ir), config(config), registration(ir, color), estimator(0), owner(0), rays(N * 2), points(N * 3),
-    valid(N), cand(N), motion(N), index(N), prevIndex(N), hold(N), parent(N), label(N), ref(N), bg(N), prevZ(N), bodyZ(N),
+    valid(N), cand(N), motion(N), index(N), prevIndex(N), hold(N), parent(N), label(N), blobOf(N), rootArea(N), ref(N), bg(N), prevZ(N), bodyZ(N),
     still(N), outside(N), trackMap(N), prevTrackMap(N), undistorted(W, H, 4)
   {
     for (int v = 0; v < H; ++v)
@@ -389,14 +390,17 @@ bool BodyTrackerImpl::ransacFloor(Plane &best)
       continue;
     if (bestCount && p.d < best.d - 0.3f)
       continue; // only a lower level (floor below a table top) or a better fit of the same one can win
-    int count = 0, below = 0; // a floor has (almost) nothing below it; a plane through a chest or a corner has
+    // A floor has (almost) nothing below it, and most points near it lie on it. A plane that slices through a
+    // chest, a wall or a corner has points below, or many more near it than on it.
+    int count = 0, below = 0, near = 0;
     for (int s = 0; s < ns; ++s)
     {
       float h = dot3(p.n, pt(samples[s])) + p.d;
       count += std::fabs(h) < FLOOR_TOL;
+      near += std::fabs(h) < 0.15f;
       below += h < -0.1f;
     }
-    if (count < minInliers || below > ns / 50)
+    if (count < minInliers || below > ns / 50 || count < near / 2)
       continue;
     if (!bestCount || p.d > best.d + 0.3f || count > bestCount)
     {
@@ -433,7 +437,7 @@ bool BodyTrackerImpl::ransacFloor(Plane &best)
 
 void BodyTrackerImpl::updateFloor()
 {
-  bool look = !hasFloor || frameCount % FLOOR_RANSAC_EVERY == 0;
+  bool look = frameCount % (hasFloor ? FLOOR_RANSAC_EVERY : FLOOR_RANSAC_EVERY / 3) == 0;
   Plane p;
   if (look && ransacFloor(p) && (!hasFloor || p.d > floor.d + 0.1f))
   {
@@ -517,7 +521,7 @@ void BodyTrackerImpl::segment()
     }
 
   // Small segments (a hand, a strand of hair cut off by a depth jump) join a neighbour across a moderate jump.
-  std::vector<float> rootArea(N, 0.f);
+  std::fill(rootArea.begin(), rootArea.end(), 0.f);
   for (int i = 0; i < N; ++i)
     if (cand[i])
       rootArea[find(i)] += pixelArea(points[i * 3 + 2]);
@@ -544,7 +548,7 @@ void BodyTrackerImpl::segment()
 
   // Label the segments that are not noise.
   blobs.clear();
-  std::vector<int> blobOf(N, -1);
+  std::fill(blobOf.begin(), blobOf.end(), -1);
   for (int i = 0; i < N; ++i)
   {
     label[i] = -1;
@@ -661,7 +665,13 @@ bool BodyTrackerImpl::splitByHeads(int b)
       isMax = isMax && (top[j] < top[k] || (top[j] == top[k] && j >= k));
       wide += top[j] > top[k] - 0.15f;
     }
-    if (isMax && wide >= 4) // head-wide (a raised hand is narrower)
+    // A head is wide (a raised hand is narrower) and has shoulders on both sides (a chair's corner or a raised
+    // arm has nothing beside it on the outside).
+    bool shoulder[2] = {false, false};
+    for (int j = std::max(0, k - 8); j <= std::min(nb - 1, k + 8); ++j)
+      if (top[j] > -1e8f && top[j] < top[k] - 0.12f)
+        shoulder[j > k] = true;
+    if (isMax && wide >= 4 && shoulder[0] && shoulder[1])
       peaks.push_back(k);
   }
   int p1 = -1, p2 = -1;
