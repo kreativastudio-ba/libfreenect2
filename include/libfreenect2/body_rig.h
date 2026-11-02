@@ -142,7 +142,7 @@ public:
     bool footLock;         ///< Detect planted feet and keep them from sliding. Default true.
     bool filter;           ///< Live: One-Euro filter on the rotations and the hips. Default true.
     float minCutoff;       ///< Live filter: Hz at rest. Default 1.5.
-    float beta;            ///< Live filter: cutoff increase per rad/s (m/s for the hips). Default 0.8.
+    float beta;            ///< Live filter: cutoff increase per rad/s (the hips: 4 x beta per m/s). Default 0.8.
     bool smooth;           ///< solveTake(): zero-phase smoothing of the joints and rotations. Default true.
     int calibrationFrames; ///< Frames with measurements before the bone lengths freeze. Default 90 (3 s).
 

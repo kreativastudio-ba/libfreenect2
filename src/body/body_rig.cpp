@@ -375,7 +375,8 @@ bool handFrame(const Obs &o, int s, Q &g, float &conf)
   const float *c = o.ch[s];
   V a = s ? v3(-1, 0, 0) : v3(1, 0, 0);
   float ck = std::min(std::min(c[0], c[9]), std::min(c[5], c[17]));
-  if (ck > 0.25f)
+  // Any confidence: callers fade the hand in by it (a threshold here would make the forearm's twist jump).
+  if (ck > 0.02f)
   {
     g = frameRot(a, v3(0, 0, 1), h[9] - h[0], h[5] - h[17]);
     conf = ck;
@@ -426,8 +427,10 @@ struct Calib
 {
   std::vector<float> s[S_COUNT];
   std::vector<float> v[V_COUNT][3];
+  std::vector<float> ankleY; // ankle heights above the floor (when it is known)
   int frames;
-  Calib(): frames(0) {}
+  bool floorKnown;
+  Calib(): frames(0), floorKnown(false) {}
 
   void add(int i, float x)
   {
@@ -506,6 +509,8 @@ struct Calib
         }
       }
       int a = s ? JointType_AnkleRight : JointType_AnkleLeft;
+      if (floorKnown && c[a] >= SURE)
+        ankleY.push_back(j[a].y);
       if (footFrame(o, s, g, conf) && conf >= SURE && c[a] >= SURE)
       {
         int b = s ? K_RBIGTOE : K_LBIGTOE;
@@ -538,8 +543,15 @@ struct Calib
       M[V_TOE] = norm(v3(DEF_V[V_TOE][0], DEF_V[V_TOE][1], DEF_V[V_TOE][2])) * L[S_FOOT];
       M[V_HEEL] = v3(0, M[V_TOE].y, -0.35f * M[V_TOE].z);
     }
-    // The heel and toe keypoints are on the shoe, about 2.5 cm above the sole.
-    float ankleHeight = -std::min(M[V_TOE].y, M[V_HEEL].y) + 0.025f;
+    // Ankle height: where the ankles are when they are lowest (standing on the floor), if the floor is known; the
+    // heel and toe keypoints are too rough for it.
+    float ankleHeight = 0.07f * k;
+    if (ankleY.size() >= 10)
+    {
+      std::vector<float> y = ankleY;
+      std::nth_element(y.begin(), y.begin() + y.size() / 5, y.end());
+      ankleHeight = clampf(y[y.size() / 5], 0.04f * k, 0.12f * k);
+    }
     M[V_SHOULDER].x = std::max(M[V_SHOULDER].x, 0.08f);
     M[V_HIP].x = std::max(M[V_HIP].x, 0.04f);
 
@@ -618,12 +630,15 @@ struct Solved
   Q g[RIG_BONE_COUNT]; // global
   float conf[RIG_BONE_COUNT];
   V hips;
+  float twist[2]; // forearm twist (radians), for the next frame's continuity
 };
 
 float hingeAngle(V d, V a, V s) { return std::atan2(dot(d, s), dot(d, a)); }
 
 // Upper bone of a two-bone limb (upper arm, thigh): primary along the bone; twist from the bend plane of the lower
-// bone when the limb is bent, else from `hint` (a direction that the rest secondary `s` should follow).
+// bone when the limb is bent, else from `fallback` (the previous frame's rotation of this bone, or its parent's) and
+// `hint` (a direction that the rest secondary `s` should follow). A small bend that disagrees with the fallback by
+// more than 100 degrees is noise (a straight limb bent slightly backwards), not a half turn of the limb.
 Q limbUpper(V a, V s, V p, V lower, Q fallback, V hint, float hintWeight)
 {
   float bend = angle(p, lower);
@@ -631,6 +646,8 @@ Q limbUpper(V a, V s, V p, V lower, Q fallback, V hint, float hintWeight)
   V pn = norm(p, a);
   V h1 = norm(perp(lower, pn), v3(0, 0, 0));
   V h0 = norm(perp(rot(swingFrom(fallback, a, p), s), pn), v3(0, 0, 0));
+  if (dot(h1, h0) < -0.17f && bend < 35 * DEG)
+    w = 0;
   if (hintWeight > 0)
   {
     V hh = norm(perp(hint, pn), v3(0, 0, 0));
@@ -748,13 +765,15 @@ bool faceFrame(const Obs &o, Q &g, float &conf)
   return true;
 }
 
-void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cfg, Solved &out)
+// prev: the previous frame of this person, or 0: nearly straight limbs keep their twist from it.
+void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cfg, const Solved *prev, Solved &out)
 {
   const V *j = o.j;
   const float *c = o.cj;
   for (int b = 0; b < RIG_BONE_COUNT; ++b)
     out.g[b] = QI, out.conf[b] = 0;
   Frames f = torsoFrames(o);
+  out.twist[0] = out.twist[1] = 0;
   out.g[RigBone_Hips] = f.hips;
   out.g[RigBone_Spine] = slerp(f.hips, f.chest, 1.0f / 3);
   out.g[RigBone_Chest] = slerp(f.hips, f.chest, 2.0f / 3);
@@ -802,24 +821,34 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
     float handConf = 0;
     bool haveHand = handFrame(o, s, hand, handConf);
 
-    Q upper = limbUpper(ax, fwd, E - S, W - E, clav, v3(0, 0, 0), 0);
+    Q upper = limbUpper(ax, fwd, E - S, W - E, prev ? prev->g[RigBone_LeftUpperArm + o4] : clav, v3(0, 0, 0), 0);
     out.g[RigBone_LeftUpperArm + o4] = upper;
     out.conf[RigBone_LeftUpperArm + o4] = std::min(c[JointType_ShoulderLeft + o4], c[JointType_ElbowLeft + o4]);
     // Elbow: a hinge, 0..150 degrees, no hyperextension; then the forearm's twist (pronation) from the hand.
     Q fore = hingeChild(upper, ax, fwd, W - E, 0, 150 * DEG, 15 * DEG);
-    if (haveHand && handConf > 0.2f)
+    if (haveHand && handConf > 0.15f)
     {
       // The twist part (about the forearm) of the hand's rotation relative to the untwisted forearm.
       Q rel = conj(fore) * hand;
       float phi = 2 * std::atan2(dot(v3(rel.x, rel.y, rel.z), ax), rel.w);
       phi -= 2 * PI * std::floor(phi / (2 * PI) + 0.5f);
-      if (phi > 70 * DEG) // palm up is -180: keep it on the supination side
-        phi -= 2 * PI;
-      phi = clampf(phi, -200 * DEG, 70 * DEG) * clampf((handConf - 0.2f) / 0.2f, 0, 1);
+      // Range -200 (palm up and a little beyond, supination) .. 70 degrees (pronation). Around palm up both turns
+      // are possible: take the one nearest last frame's.
+      const float lo = -200 * DEG, hi = 70 * DEG;
+      float alt = phi - 2 * PI;
+      bool okA = phi >= lo && phi <= hi, okB = alt >= lo && alt <= hi;
+      float ref = prev ? prev->twist[s] : 0;
+      if (okA && okB)
+        phi = std::fabs(alt - ref) < std::fabs(phi - ref) ? alt : phi;
+      else if (!okA)
+        phi = okB ? alt : std::fabs(lo - ref) < std::fabs(hi - ref) ? lo : hi;
+      phi *= clampf((handConf - 0.15f) / 0.3f, 0, 1);
       fore = fore * axisAngle(ax, phi);
+      out.twist[s] = phi;
     }
     out.g[RigBone_LeftLowerArm + o4] = fore;
-    out.conf[RigBone_LeftLowerArm + o4] = std::min(c[JointType_ElbowLeft + o4], c[JointType_WristLeft + o4]);
+    out.conf[RigBone_LeftLowerArm + o4] = std::min(std::min(c[JointType_ElbowLeft + o4], c[JointType_WristLeft + o4]),
+                                                   std::max(handConf, 0.1f)); // its twist comes from the hand
     // Wrist: limited swing (flexion, deviation) and little twist (the forearm has it).
     Q handG = fore;
     if (haveHand)
@@ -868,7 +897,8 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
     V toes = haveFoot ? rot(foot, fwd) : j[JointType_FootLeft + o4] - A;
     float toesConf = haveFoot ? footConf : std::min(c[JointType_FootLeft + o4], c[JointType_AnkleLeft + o4]);
     float legConf = std::min(std::min(c[JointType_HipLeft + o4], c[JointType_KneeLeft + o4]), c[JointType_AnkleLeft + o4]);
-    Q thigh = limbUpper(down, back, K - H, A - K, f.hips, toes * -1, clampf((toesConf - 0.2f) / 0.3f, 0, 1));
+    Q thigh = limbUpper(down, back, K - H, A - K, prev ? prev->g[RigBone_LeftUpperLeg + o4] : f.hips, toes * -1,
+                        clampf((toesConf - 0.2f) / 0.3f, 0, 1));
     Q shin = hingeChild(thigh, down, back, A - K, 0, 155 * DEG, 10 * DEG);
     Q footG = shin;
     if (haveFoot)
@@ -947,7 +977,7 @@ void legIk(const RigSkeleton &sk, RigPose &p, int s, V target)
   }
 }
 
-const float CONTACT_HEIGHT = 0.06f, CONTACT_SPEED = 0.35f; // sole above the floor (m), horizontal speed (m/s)
+const float CONTACT_HEIGHT = 0.08f, CONTACT_SPEED = 0.5f; // sole above the floor (m), horizontal speed (m/s)
 
 // Height of the ankle above the floor in the rest pose.
 float ankleHeight(const RigSkeleton &sk, int s)
@@ -1046,6 +1076,48 @@ void smoothObs(std::vector<Obs> &obs, int K)
     }
 }
 
+// Zero-phase smoothing of each bone's local rotations: a Gaussian window over past and future frames, weighted by
+// the bone's confidence (an unsure frame takes its neighbours' rotation) and, in a second pass, by closeness to the
+// first result (a one-frame flip is dropped). Quaternions in the window are put in the centre's hemisphere and averaged
+// (fine for the small spread of a short window).
+void smoothRotations(std::vector<RigPose> &poses, int K)
+{
+  size_t n = poses.size();
+  std::vector<Q> in(n), first(n);
+  for (int b = 0; b < RIG_BONE_COUNT; ++b)
+  {
+    for (size_t i = 0; i < n; ++i)
+      in[i] = fromV4(poses[i].rotation[b]);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      for (size_t t = 0; t < n; ++t)
+      {
+        Q c = in[t], sum = q4(0, 0, 0, 0);
+        for (int d = -K; d <= K; ++d)
+        {
+          long i = (long)t + d;
+          if (i < 0 || i >= (long)n)
+            continue;
+          Q q = in[i];
+          if (qdot(q, c) < 0)
+            q = q4(-q.x, -q.y, -q.z, -q.w);
+          float w = std::exp(-2.0f * d * d / (float)(K * K)) * (poses[i].confidence[b] + 0.05f);
+          if (pass)
+          {
+            float r = qangle(q, first[t]) / (20 * DEG);
+            w /= 1 + r * r;
+          }
+          sum = q4(sum.x + q.x * w, sum.y + q.y * w, sum.z + q.z * w, sum.w + q.w * w);
+        }
+        if (pass)
+          poses[t].rotation[b] = toV4(qnorm(sum));
+        else
+          first[t] = qnorm(sum);
+      }
+    }
+  }
+}
+
 // One-Euro filter on a quaternion (slerp towards the measurement) and on a position.
 struct QuatEuro
 {
@@ -1053,7 +1125,8 @@ struct QuatEuro
   float speed;
   bool init;
   QuatEuro(): q(QI), speed(0), init(false) {}
-  Q apply(Q m, float dt, float minCutoff, float beta)
+  // trust 0..1 scales the cutoff: unsure bones are smoothed more.
+  Q apply(Q m, float dt, float minCutoff, float beta, float trust = 1)
   {
     if (!init || qdot(q, q) < 0.5f)
     {
@@ -1062,8 +1135,12 @@ struct QuatEuro
     }
     float ad = 1 / (1 + 1 / (2 * PI * 1.0f * dt));
     speed += ad * (qangle(q, m) / dt - speed);
-    float cutoff = minCutoff + beta * speed;
+    float cutoff = (minCutoff + beta * speed) * (0.15f + 0.85f * clampf(trust, 0, 1));
     float a = 1 / (1 + 1 / (2 * PI * cutoff * dt));
+    // No joint turns faster than 12 rad/s: a bigger step is a measurement flipping, taken in over several frames.
+    float step = qangle(q, m) * a, maxStep = 12 * dt;
+    if (step > maxStep)
+      a *= maxStep / step;
     q = qnorm(slerp(q, m, a));
     return q;
   }
@@ -1142,9 +1219,11 @@ public:
   PosEuro hipsFilter;
   V up;        // no floor: the person's mean up direction (camera space turned)
   float floorY; // no floor: estimated floor height
-  bool haveUp, haveFloorY, havePrev;
+  bool haveUp, haveFloorY, havePrev, havePrevSolved;
+  Solved prevSolved;
   bool contact[2];
   V lock[2], prevAnkle[2];
+  float footSpeed[2];
   float lockWeight[2];
 
   void reset()
@@ -1156,11 +1235,11 @@ public:
     for (int b = 0; b < RIG_BONE_COUNT; ++b)
       rotFilter[b] = QuatEuro();
     hipsFilter = PosEuro();
-    haveUp = haveFloorY = havePrev = false;
+    haveUp = haveFloorY = havePrev = havePrevSolved = false;
     up = v3(0, 1, 0);
     floorY = 0;
     for (int s = 0; s < 2; ++s)
-      contact[s] = false, lockWeight[s] = 0, lock[s] = prevAnkle[s] = v3(0, 0, 0);
+      contact[s] = false, lockWeight[s] = footSpeed[s] = 0, lock[s] = prevAnkle[s] = v3(0, 0, 0);
   }
 };
 
@@ -1205,13 +1284,16 @@ bool RigSolver::solve(const Body &body, const Vector4 &floorClipPlane, float dt,
   }
   if (!m.skeleton.calibrated)
   {
+    m.calib.floorKnown = floor;
     m.calib.measure(o);
     m.calib.build(m.skeleton);
     m.skeleton.calibrated = m.calib.frames >= m.config.calibrationFrames;
   }
   const RigSkeleton &sk = m.skeleton;
   Solved s;
-  solveFrame(o, sk, m.config, s);
+  solveFrame(o, sk, m.config, m.havePrevSolved ? &m.prevSolved : 0, s);
+  m.prevSolved = s;
+  m.havePrevSolved = true;
   toLocal(s, pose);
   pose.valid = true;
   pose.trackingId = body.trackingId;
@@ -1220,8 +1302,9 @@ bool RigSolver::solve(const Body &body, const Vector4 &floorClipPlane, float dt,
   if (m.config.filter)
   {
     for (int b = 0; b < RIG_BONE_COUNT; ++b)
-      pose.rotation[b] = toV4(m.rotFilter[b].apply(fromV4(pose.rotation[b]), dt, m.config.minCutoff, m.config.beta));
-    pose.hips = toRV(m.hipsFilter.apply(fromRV(pose.hips), dt, m.config.minCutoff, m.config.beta));
+      pose.rotation[b] = toV4(m.rotFilter[b].apply(fromV4(pose.rotation[b]), dt, m.config.minCutoff, m.config.beta,
+                                                   pose.confidence[b] / SURE));
+    pose.hips = toRV(m.hipsFilter.apply(fromRV(pose.hips), dt, m.config.minCutoff, 4 * m.config.beta));
   }
   V heads[RIG_BONE_COUNT];
   Q g[RIG_BONE_COUNT];
@@ -1240,19 +1323,26 @@ bool RigSolver::solve(const Body &body, const Vector4 &floorClipPlane, float dt,
     for (int b = 0; b < RIG_BONE_COUNT; ++b)
       heads[b].y -= m.floorY;
   }
-  // Foot locking, causal: lock where the foot landed, release over a few frames.
+  // Foot locking, causal: lock where the foot landed, release over a few frames. Speeds are smoothed a little.
+  for (int f = 0; f < 2; ++f)
+  {
+    V a = heads[RigBone_LeftFoot + 4 * f];
+    float v = m.havePrev ? len(v3(a.x - m.prevAnkle[f].x, 0, a.z - m.prevAnkle[f].z)) / dt : 0;
+    m.footSpeed[f] = m.havePrev ? m.footSpeed[f] * 0.5f + v * 0.5f : 1e3f;
+    m.prevAnkle[f] = a;
+  }
   for (int f = 0; f < 2; ++f)
   {
     int foot = RigBone_LeftFoot + 4 * f;
     V a = heads[foot];
     float h = a.y - ankleHeight(sk, f);
-    float speed = m.havePrev ? len(v3(a.x - m.prevAnkle[f].x, 0, a.z - m.prevAnkle[f].z)) / dt : 1e9f;
+    float speed = m.footSpeed[f], other = m.footSpeed[1 - f];
     float drift = len(v3(a.x - m.lock[f].x, 0, a.z - m.lock[f].z));
-    m.prevAnkle[f] = a;
     bool seen = pose.confidence[RigBone_LeftLowerLeg + 4 * f] > 0.3f;
     // Hysteresis: a planted foot stays planted until it lifts or the measurement walks 10 cm away.
     bool on = seen && m.config.footLock &&
-              (m.contact[f] ? h < CONTACT_HEIGHT * 1.5f && drift < 0.10f : h < CONTACT_HEIGHT && speed < CONTACT_SPEED);
+              (m.contact[f] ? h < CONTACT_HEIGHT * 1.5f && drift < 0.10f
+                            : h < CONTACT_HEIGHT && (speed < CONTACT_SPEED || (speed < 3 * CONTACT_SPEED && speed < 0.4f * other)));
     if (on && !m.contact[f])
       m.lock[f] = a;
     m.contact[f] = on;
@@ -1307,12 +1397,14 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
     smoothObs(obs, std::max(2, (int)std::floor(fps / 6 + 0.5f)));
 
   Calib calib;
+  calib.floorKnown = floor;
   for (size_t i = 0; i < n; ++i)
     calib.measure(obs[i]);
   calib.build(skeleton);
   skeleton.calibrated = true;
 
   std::vector<bool> have(n);
+  std::vector<Solved> solved(n);
   for (size_t i = 0; i < n; ++i)
   {
     RigPose &p = poses[i];
@@ -1322,8 +1414,8 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
     have[i] = std::min(obs[i].cj[JointType_SpineBase], obs[i].cj[JointType_SpineShoulder]) > 0.05f;
     if (!have[i])
       continue;
-    Solved s;
-    solveFrame(obs[i], skeleton, config, s);
+    Solved &s = solved[i];
+    solveFrame(obs[i], skeleton, config, i && have[i - 1] ? &solved[i - 1] : 0, s);
     toLocal(s, p);
     p.valid = frames[i].isTracked;
     p.trackingId = frames[i].trackingId;
@@ -1341,27 +1433,10 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
       poses[i] = poses[i - 1], poses[i].valid = false;
 
   if (config.smooth)
-  {
-    // Zero-phase slerp smoothing of the rotations: an exponential filter forwards, then backwards.
-    const float a = 0.6f;
-    for (int b = 0; b < RIG_BONE_COUNT; ++b)
-    {
-      for (int dir = 0; dir < 2; ++dir)
-      {
-        Q q = QI;
-        for (size_t k = 0; k < n; ++k)
-        {
-          size_t i = dir ? n - 1 - k : k;
-          Q m = fromV4(poses[i].rotation[b]);
-          q = k ? slerp(q, m, a) : m;
-          poses[i].rotation[b] = toV4(qnorm(q));
-        }
-      }
-    }
-  }
+    smoothRotations(poses, std::max(2, (int)std::floor(fps / 6 + 0.5f)));
 
-  // Floor: the soles stand on y = 0. With legs in view, the median lowest sole (one foot is down most of the time);
-  // else (no floor, legs hidden) the hips at standing height.
+  // Floor: the tracker's floor is y = 0. Without one: below the ankles when they are lowest (20th percentile of the
+  // lower ankle: one foot is down most of the time), or with the legs hidden the hips at standing height.
   std::vector<V> heads(n * RIG_BONE_COUNT);
   std::vector<float> soles, hipsUp;
   for (size_t i = 0; i < n; ++i)
@@ -1378,12 +1453,10 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
       hipsUp.push_back(poses[i].hips.y - skeleton.offset[RigBone_Hips].y);
   }
   float dy = 0;
-  if (soles.size() > n / 3)
+  if (!floor && soles.size() > n / 3)
   {
-    // Trust the measured floor over a large correction (feet off the ground most of the take).
-    dy = Calib::median(soles, 0, 1);
-    if (floor && std::fabs(dy) > 0.1f)
-      dy = 0;
+    std::nth_element(soles.begin(), soles.begin() + soles.size() / 5, soles.end());
+    dy = soles[soles.size() / 5];
   }
   else if (!floor && !hipsUp.empty())
     dy = Calib::median(hipsUp, 0, 1);
@@ -1398,8 +1471,20 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
 
   if (!config.footLock)
     return;
-  // Contacts: sole near the floor and the ankle slow (over +-2 frames); gaps of up to 3 frames with the foot still
-  // low are closed (noise), segments shorter than 3 frames dropped.
+  // Contacts: sole near the floor and the ankle slow (over +-2 frames), or (walking, noisy legs) clearly slower than
+  // the other foot; gaps of up to 3 frames with the foot still low are closed, segments shorter than 3 frames dropped.
+  std::vector<float> speed[2];
+  for (int s = 0; s < 2; ++s)
+  {
+    int foot = RigBone_LeftFoot + 4 * s;
+    speed[s].resize(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+      size_t i0 = i >= 2 ? i - 2 : 0, i1 = std::min(n - 1, i + 2);
+      V p = heads[i0 * RIG_BONE_COUNT + foot], q = heads[i1 * RIG_BONE_COUNT + foot];
+      speed[s][i] = i1 > i0 ? len(v3(q.x - p.x, 0, q.z - p.z)) * fps / (float)(i1 - i0) : 0;
+    }
+  }
   for (int s = 0; s < 2; ++s)
   {
     int foot = RigBone_LeftFoot + 4 * s;
@@ -1407,12 +1492,10 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
     std::vector<char> on(n, 0), low(n, 0);
     for (size_t i = 0; i < n; ++i)
     {
-      size_t i0 = i >= 2 ? i - 2 : 0, i1 = std::min(n - 1, i + 2);
-      V p = heads[i0 * RIG_BONE_COUNT + foot], q = heads[i1 * RIG_BONE_COUNT + foot];
-      float speed = i1 > i0 ? len(v3(q.x - p.x, 0, q.z - p.z)) * fps / (float)(i1 - i0) : 0;
+      float v = speed[s][i];
       low[i] = have[i] && poses[i].confidence[RigBone_LeftLowerLeg + 4 * s] > 0.3f &&
                heads[i * RIG_BONE_COUNT + foot].y - ah < CONTACT_HEIGHT;
-      on[i] = low[i] && speed < CONTACT_SPEED;
+      on[i] = low[i] && (v < CONTACT_SPEED || (v < 3 * CONTACT_SPEED && v < 0.4f * speed[1 - s][i]));
     }
     for (size_t i = 1; i < n; ++i)
       if (on[i - 1] && !on[i])
@@ -1609,9 +1692,12 @@ bool writeRigJson(const std::string &path, const RigSkeleton &skeleton, const st
     o << ", " << F::num(b, skeleton.tail[i].z) << ']';
   }
   o << "]},\n";
+  size_t first = 0;
+  while (first + 1 < poses.size() && !poses[first].valid)
+    ++first;
   if (!poses.empty())
   {
-    const RigPose &p = poses[0];
+    const RigPose &p = poses[first];
     o << "  \"sensor\": {\"position\": [" << F::num(b, p.sensor.x);
     o << ", " << F::num(b, p.sensor.y);
     o << ", " << F::num(b, p.sensor.z) << "], \"rotation\": [" << F::num(b, p.sensorRotation.x);

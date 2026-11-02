@@ -26,7 +26,7 @@
 
 /** @file kinect_mocap.cpp Motion capture: a recording (or the live Kinect) -> BVH and/or rig JSON.
  *
- *     kinect_mocap <session.lf2r | -live> <out.bvh | out.json> [options]
+ *     kinect_mocap <session.lf2r | -live | frames/> <out.bvh | out.json> [options]
  *       --names generic|mixamo   BVH bone names (default generic: Hips, LeftUpperArm, ...)
  *       --fingers                write the finger bones to the BVH
  *       --from N --to M          depth frames N..M of the recording (0-based, M inclusive)
@@ -37,6 +37,10 @@
  *       --json <file>            also write the rig JSON
  *       --seconds S              -live: stop after S seconds (else Ctrl-C)
  *       --ir <dir> [every=30]    write <dir>/NNNNN.pgm: the IR image (true view) of every n-th output frame
+ *
+ * frames/ is a folder of raw frames instead of a recording (synthetic data, other sources): params.txt with
+ * "fx fy cx cy" of an undistorted 512x424 depth camera, and NNNNNNN_depth.f32 (millimetres) + NNNNNNN_ir.f32,
+ * 512x424 float32 each in the raw (mirrored) orientation, one pair per frame at 30 fps.
  *
  * Output frames are on a 30 fps grid by the device's depth timestamps: frames the recording dropped are interpolated.
  * See doc/mocap.md.
@@ -56,6 +60,8 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,7 +103,12 @@ struct Collector: FrameListener
   int irEvery;
 
   Collector(): tracker(0), ir(0), bodyIndex(512, 424, 1), keep(true), got(0), irEvery(30) {}
-  ~Collector() { delete ir; }
+  ~Collector() { releaseIr(); }
+  void releaseIr()
+  {
+    delete ir;
+    ir = 0;
+  }
 
   virtual bool onNewFrame(Frame::Type type, Frame *f)
   {
@@ -146,7 +157,7 @@ PacketPipeline *gpuPipeline()
 
 void usage(const char *argv0)
 {
-  std::cerr << "Usage: " << argv0 << " <session.lf2r | -live> <out.bvh | out.json> [--names generic|mixamo] [--fingers]\n"
+  std::cerr << "Usage: " << argv0 << " <session.lf2r | -live | frames/> <out.bvh | out.json> [--names generic|mixamo] [--fingers]\n"
             << "       [--from N] [--to M] [--person auto|ID] [--no-smooth] [--causal] [--json file] [--seconds S]\n"
             << "       [--ir dir [every]]" << std::endl;
 }
@@ -155,6 +166,12 @@ bool endsWith(const std::string &s, const char *e)
 {
   size_t n = strlen(e);
   return s.size() >= n && s.compare(s.size() - n, n, e) == 0;
+}
+
+bool isDir(const std::string &p)
+{
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 float dist(const Body &a, const Body &b)
@@ -216,7 +233,7 @@ int main(int argc, char **argv)
 
   setGlobalLogger(createConsoleLogger(Logger::Warning));
   PoseJointEstimator::Config pc;
-  pc.filter = causal; // the whole-take path smooths with past and future frames itself
+  pc.filter = false; // the whole take is smoothed with past and future frames, --causal by the rig's live filter
   PoseJointEstimator estimator(pc);
   std::cerr << "pose network: " << estimator.status() << std::endl;
   if (!estimator.ready())
@@ -247,8 +264,57 @@ int main(int argc, char **argv)
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     dev->stop();
     dev->close();
+    col.releaseIr(); // the pipeline's frame memory goes with the device
     delete dev;
     col.tracker = 0;
+  }
+  else if (isDir(input))
+  {
+    std::ifstream pf((input + "/params.txt").c_str());
+    Freenect2Device::IrCameraParams ip;
+    Freenect2Device::ColorCameraParams cp;
+    memset(&ip, 0, sizeof(ip));
+    memset(&cp, 0, sizeof(cp));
+    if (!(pf >> ip.fx >> ip.fy >> ip.cx >> ip.cy))
+    {
+      std::cerr << input << "/params.txt: expected fx fy cx cy" << std::endl;
+      return 1;
+    }
+    cp.fx = cp.fy = 1081.37f, cp.cx = 959.5f, cp.cy = 539.5f;
+    std::vector<std::string> names;
+    if (DIR *d = opendir(input.c_str()))
+    {
+      while (dirent *e = readdir(d))
+        if (endsWith(e->d_name, "_depth.f32"))
+          names.push_back(std::string(e->d_name, strlen(e->d_name) - 10));
+      closedir(d);
+    }
+    std::sort(names.begin(), names.end());
+    if (to < 0 || to >= (long)names.size())
+      to = (long)names.size() - 1;
+    BodyTracker tracker(ip, cp);
+    tracker.setJointEstimator(&estimator);
+    col.tracker = &tracker;
+    for (long i = std::max(0L, from - 90); i <= to; ++i)
+    {
+      col.keep = i >= from;
+      Frame *ir = new Frame(512, 424, 4), depth(512, 424, 4);
+      std::ifstream fd((input + "/" + names[i] + "_depth.f32").c_str(), std::ios::binary);
+      std::ifstream fi((input + "/" + names[i] + "_ir.f32").c_str(), std::ios::binary);
+      fd.read((char *)depth.data, 512 * 424 * 4);
+      fi.read((char *)ir->data, 512 * 424 * 4);
+      if (!fd || !fi)
+      {
+        std::cerr << names[i] << ": cannot read" << std::endl;
+        delete ir;
+        return 1;
+      }
+      depth.format = ir->format = Frame::Float;
+      depth.timestamp = ir->timestamp = (uint32_t)std::floor(i * TICKS_PER_FRAME + 0.5);
+      depth.sequence = ir->sequence = (uint32_t)i;
+      col.onNewFrame(Frame::Ir, ir);
+      col.onNewFrame(Frame::Depth, &depth);
+    }
   }
   else
   {
@@ -284,6 +350,7 @@ int main(int argc, char **argv)
       if ((i - start) % 300 == 0)
         std::cerr << "frame " << i << " / " << to << "\r" << std::flush;
     }
+    col.releaseIr(); // the pipeline's frame memory goes with the reader
     std::cerr << std::endl;
   }
   double trackSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
