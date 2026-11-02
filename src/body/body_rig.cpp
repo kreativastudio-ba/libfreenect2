@@ -639,10 +639,11 @@ float hingeAngle(V d, V a, V s) { return std::atan2(dot(d, s), dot(d, a)); }
 // bone when the limb is bent, else from `fallback` (the previous frame's rotation of this bone, or its parent's) and
 // `hint` (a direction that the rest secondary `s` should follow). A small bend that disagrees with the fallback by
 // more than 100 degrees is noise (a straight limb bent slightly backwards), not a half turn of the limb.
-Q limbUpper(V a, V s, V p, V lower, Q fallback, V hint, float hintWeight)
+Q limbUpper(V a, V s, V p, V lower, Q fallback, V hint, float hintWeight, float lowerConf)
 {
   float bend = angle(p, lower);
-  float w = clampf((bend - 20 * DEG) / (25 * DEG), 0, 1);
+  // An unsure lower joint (a wrist behind the body) does not turn the limb.
+  float w = clampf((bend - 20 * DEG) / (25 * DEG), 0, 1) * clampf((lowerConf - 0.25f) / 0.25f, 0, 1);
   V pn = norm(p, a);
   V h1 = norm(perp(lower, pn), v3(0, 0, 0));
   V h0 = norm(perp(rot(swingFrom(fallback, a, p), s), pn), v3(0, 0, 0));
@@ -821,7 +822,8 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
     float handConf = 0;
     bool haveHand = handFrame(o, s, hand, handConf);
 
-    Q upper = limbUpper(ax, fwd, E - S, W - E, prev ? prev->g[RigBone_LeftUpperArm + o4] : clav, v3(0, 0, 0), 0);
+    Q upper = limbUpper(ax, fwd, E - S, W - E, prev ? prev->g[RigBone_LeftUpperArm + o4] : clav, v3(0, 0, 0), 0,
+                        std::min(c[JointType_ElbowLeft + o4], c[JointType_WristLeft + o4]));
     out.g[RigBone_LeftUpperArm + o4] = upper;
     out.conf[RigBone_LeftUpperArm + o4] = std::min(c[JointType_ShoulderLeft + o4], c[JointType_ElbowLeft + o4]);
     // Elbow: a hinge, 0..150 degrees, no hyperextension; then the forearm's twist (pronation) from the hand.
@@ -898,7 +900,8 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
     float toesConf = haveFoot ? footConf : std::min(c[JointType_FootLeft + o4], c[JointType_AnkleLeft + o4]);
     float legConf = std::min(std::min(c[JointType_HipLeft + o4], c[JointType_KneeLeft + o4]), c[JointType_AnkleLeft + o4]);
     Q thigh = limbUpper(down, back, K - H, A - K, prev ? prev->g[RigBone_LeftUpperLeg + o4] : f.hips, toes * -1,
-                        clampf((toesConf - 0.2f) / 0.3f, 0, 1));
+                        clampf((toesConf - 0.2f) / 0.3f, 0, 1),
+                        std::min(c[JointType_KneeLeft + o4], c[JointType_AnkleLeft + o4]));
     Q shin = hingeChild(thigh, down, back, A - K, 0, 155 * DEG, 10 * DEG);
     Q footG = shin;
     if (haveFoot)

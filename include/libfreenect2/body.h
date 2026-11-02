@@ -147,7 +147,9 @@ struct Joint
   float confidence;             ///< 0..1.
 };
 
-/** Joint orientation as a quaternion (x, y, z, w). Not estimated yet: always the identity. */
+/** Joint orientation as a quaternion (x, y, z, w), absolute (camera space), as in the SDK: Y along the bone to the
+ * child joint; zero for the leaf joints (Head, hand tips, thumbs, feet). PoseJointEstimator fills it; else identity.
+ * For animating a character, body_rig.h gives local rotations of a humanoid skeleton instead. */
 struct JointOrientation
 {
   JointType type;

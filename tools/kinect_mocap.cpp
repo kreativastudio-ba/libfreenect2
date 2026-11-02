@@ -339,6 +339,9 @@ int main(int argc, char **argv)
     tracker.setJointEstimator(&estimator);
     col.tracker = &tracker;
     reader.setIrAndDepthFrameListener(&col);
+    // For syncing with audio recorded alongside (Stipple's audio.wav): output frame 0 is this depth packet.
+    fprintf(stderr, "frame 0 of the output = depth frame %ld, %.3f s after the recording started\n", from,
+            reader.packet(depth[from]).time / 1e6);
     // The tracker learns the background and confirms people over the first frames: start 3 s early.
     long start = std::max(0L, from - 90);
     for (long i = start; i <= to; ++i)
@@ -360,6 +363,18 @@ int main(int argc, char **argv)
     return 1;
   }
 
+  for (size_t i = 0; i < col.irImages.size(); ++i)
+  {
+    size_t k = (size_t)std::floor((col.irImages[i].first - col.frames[0].timestamp) / TICKS_PER_FRAME + 0.5);
+    if (k % irEvery)
+      continue;
+    char name[32];
+    snprintf(name, sizeof name, "/%05zu.pgm", k);
+    std::ofstream f((irDir + name).c_str(), std::ios::binary);
+    f << "P5\n512 424\n255\n";
+    f.write((const char *)&col.irImages[i].second[0], 512 * 424);
+  }
+
   // The person: a tracking ID, or the one tracked longest, followed to the nearest body when their track is lost.
   std::map<uint64_t, int> count;
   for (size_t i = 0; i < col.frames.size(); ++i)
@@ -377,7 +392,7 @@ int main(int argc, char **argv)
     id = strtoull(person.c_str(), 0, 10);
   if (!count.count(id))
   {
-    std::cerr << "nobody tracked" << (person == "auto" ? "" : " with that ID") << "; IDs:";
+    std::cerr << "nobody tracked in " << col.frames.size() << " frames" << (person == "auto" ? "" : " with that ID") << "; IDs:";
     for (std::map<uint64_t, int>::const_iterator it = count.begin(); it != count.end(); ++it)
       std::cerr << " " << it->first << " (" << it->second << " frames)";
     std::cerr << std::endl;
@@ -456,17 +471,6 @@ int main(int argc, char **argv)
   {
     std::cerr << "cannot write the output" << std::endl;
     return 1;
-  }
-  for (size_t i = 0; i < col.irImages.size(); ++i)
-  {
-    size_t k = (size_t)std::floor((col.irImages[i].first - ts0) / TICKS_PER_FRAME + 0.5);
-    if (k % irEvery)
-      continue;
-    char name[32];
-    snprintf(name, sizeof name, "/%05zu.pgm", k);
-    std::ofstream f((irDir + name).c_str(), std::ios::binary);
-    f << "P5\n512 424\n255\n";
-    f.write((const char *)&col.irImages[i].second[0], 512 * 424);
   }
   int contacts[2] = {0, 0};
   for (size_t i = 0; i < n; ++i)
