@@ -245,9 +245,10 @@ V fingerRest(int side, int finger)
   return finger == 0 ? norm(v3(s, 0, 1)) : v3(s, 0, 0);
 }
 
-// Head: the nose is this far below the horizontal through the ears / eyes when the head is upright (synthetic ground
-// truth, body/synth: medians 22 and 64 degrees relative to the Neck -> Head line).
-const float NOSE_BELOW_EARS = 22 * DEG, NOSE_BELOW_EYES = 64 * DEG;
+// Nose, eyes (left, right), ears (left, right) relative to the Head joint in the head's rest frame (x left, y along
+// Neck -> Head, z forward): medians of the synthetic ground truth (body/synth, MakeHuman bodies).
+const float FACE_MODEL[5][3] = {{0, -0.086f, 0.108f}, {0.0285f, -0.045f, 0.087f}, {-0.0285f, -0.045f, 0.087f},
+                                {0.092f, -0.036f, -0.018f}, {-0.092f, -0.036f, -0.018f}};
 const float SURE = 0.5f;  // confidence of a measurement good enough for bone lengths
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -285,6 +286,7 @@ struct Obs
   float ck[BODY_KEYPOINT_COUNT];
   V h[2][HAND_KEYPOINT_COUNT];
   float ch[2][HAND_KEYPOINT_COUNT];
+  V camO, camX, camY, camZ; // the sensor's origin and axes (camera space x, y, z) in rig space
   bool any;
 };
 
@@ -297,6 +299,8 @@ float confOf(const Joint &j)
 void toObs(const Body &b, const Xf &x, Obs &o)
 {
   memset(&o, 0, sizeof(o));
+  o.camO = x.apply(v3(0, 0, 0));
+  o.camX = x.apply(v3(1, 0, 0)) - o.camO, o.camY = x.apply(v3(0, 1, 0)) - o.camO, o.camZ = x.apply(v3(0, 0, 1)) - o.camO;
   o.any = b.isTracked;
   if (!b.isTracked)
     return;
@@ -334,6 +338,8 @@ void transformObs(Obs &o, Q r, float dy)
   for (int s = 0; s < 2; ++s)
     for (int i = 0; i < HAND_KEYPOINT_COUNT; ++i)
       o.h[s][i] = rot(r, o.h[s][i]) - v3(0, dy, 0);
+  o.camO = rot(r, o.camO) - v3(0, dy, 0);
+  o.camX = rot(r, o.camX), o.camY = rot(r, o.camY), o.camZ = rot(r, o.camZ);
 }
 
 enum Kp { K_NOSE = 0, K_LEYE, K_REYE, K_LEAR, K_REAR, K_LBIGTOE = 17, K_LSMALLTOE, K_LHEEL, K_RBIGTOE, K_RSMALLTOE, K_RHEEL };
@@ -515,8 +521,11 @@ struct Calib
 
   void build(RigSkeleton &sk) const
   {
-    float torso = median(s[S_TORSO], DEF_S[S_TORSO]);
-    float k = clampf(torso / DEF_S[S_TORSO], 0.6f, 1.3f);
+    // Body size: from the torso, else (hips hidden at a desk) from the upper arms.
+    float k = s[S_TORSO].size() >= 5 ? median(s[S_TORSO], 0) / DEF_S[S_TORSO]
+            : s[S_UARM].size() >= 5 ? median(s[S_UARM], 0) / DEF_S[S_UARM] : 1;
+    k = clampf(k, 0.6f, 1.3f);
+    float torso = median(s[S_TORSO], DEF_S[S_TORSO] * k);
     float L[S_COUNT];
     for (int i = 0; i < S_COUNT; ++i)
       L[i] = median(s[i], (i < S_FINGER ? DEF_S[i] : DEF_FINGER[i - S_FINGER]) * k);
@@ -634,14 +643,109 @@ Q limbUpper(V a, V s, V p, V lower, Q fallback, V hint, float hintWeight)
   return frameRot(a, s, p, h);
 }
 
-// Hinge child (forearm, shin, finger joints): global rotation of the parent, bent about the hinge only.
-Q hingeChild(Q parent, V a, V s, V p, float lo, float hi, float *bend = 0)
+// Hinge child (forearm, shin, finger joints): the parent's rotation bent about the hinge (lo..hi), plus at most
+// `side` out of the hinge's plane (an elbow's carrying angle, a knee's play; it also keeps a nearly straight limb,
+// whose plane is unknown, on its measured direction).
+Q hingeChild(Q parent, V a, V s, V p, float lo, float hi, float side = 0)
 {
   V d = rot(conj(parent), norm(p, rot(parent, a)));
+  V h = norm(cross(a, s));
   float t = clampf(hingeAngle(d, a, s), lo, hi);
-  if (bend)
-    *bend = t;
-  return parent * axisAngle(norm(cross(a, s)), t);
+  Q bend = axisAngle(h, t);
+  if (side > 0)
+  {
+    float out = clampf(std::asin(clampf(dot(d, h), -1, 1)), -side, side);
+    V inPlane = rot(bend, a);
+    bend = fromTo(inPlane, inPlane * std::cos(out) + h * std::sin(out)) * bend;
+  }
+  return parent * bend;
+}
+
+// Head rotation from the face keypoints (nose, eyes, ears) by a weak-perspective fit of FACE_MODEL to their image
+// positions, scaled to metres at the head's depth: 2D positions are precise where the depth of a nose or an ear is
+// not. Needs four keypoints (the model is not flat: the ears are behind the face).
+bool faceFrame(const Obs &o, Q &g, float &conf)
+{
+  float w[5], sw = 0;
+  int n = 0;
+  for (int i = 0; i < 5; ++i)
+  {
+    w[i] = o.ck[i] >= 0.3f ? o.ck[i] : 0;
+    n += w[i] > 0, sw += w[i];
+  }
+  // A virtual camera looking straight at the head: weak perspective is then nearly exact.
+  V vz = o.j[JointType_Head] - o.camO;
+  float z0 = len(vz);
+  if (n < 4 || w[K_NOSE] == 0 || z0 < 0.3f)
+    return false;
+  vz = vz * (1 / z0);
+  V vx = norm(perp(o.camX, vz)), vy = cross(vz, vx);
+  float ix[5], iy[5];
+  V m[5];
+  for (int i = 0; i < 5; ++i)
+  {
+    V d = o.k[i] - o.camO;
+    float z = std::max(dot(d, vz), 0.1f);
+    ix[i] = dot(d, vx) / z * z0, iy[i] = dot(d, vy) / z * z0;
+    m[i] = v3(FACE_MODEL[i][0], FACE_MODEL[i][1], FACE_MODEL[i][2]);
+  }
+  // POSIT-style: refit with each point's image position corrected for its depth in front of / behind the head.
+  V r1, r2, r3 = v3(0, 0, 0);
+  for (int pass = 0; pass < 3; ++pass)
+  {
+    float px[5], py[5], cx = 0, cy = 0;
+    V cm = v3(0, 0, 0);
+    for (int i = 0; i < 5; ++i)
+    {
+      float e = 1 + dot(r3, m[i]) / z0;
+      px[i] = ix[i] * e, py[i] = iy[i] * e;
+      cx += w[i] * px[i], cy += w[i] * py[i], cm = cm + m[i] * w[i];
+    }
+    cx /= sw, cy /= sw, cm = cm * (1 / sw);
+    // A (2x3) = B S^-1 with S = sum w m m^T, B = sum w p m^T (centred).
+    double S[3][3] = {{0}}, B[2][3] = {{0}};
+    for (int i = 0; i < 5; ++i)
+    {
+      V d = m[i] - cm;
+      double dv[3] = {d.x, d.y, d.z}, pv[2] = {px[i] - cx, py[i] - cy};
+      for (int r = 0; r < 3; ++r)
+      {
+        for (int c = 0; c < 3; ++c)
+          S[r][c] += w[i] * dv[r] * dv[c];
+        for (int q = 0; q < 2; ++q)
+          B[q][r] += w[i] * pv[q] * dv[r];
+      }
+    }
+    double det = S[0][0] * (S[1][1] * S[2][2] - S[1][2] * S[2][1]) - S[0][1] * (S[1][0] * S[2][2] - S[1][2] * S[2][0]) +
+                 S[0][2] * (S[1][0] * S[2][1] - S[1][1] * S[2][0]);
+    if (std::fabs(det) < 1e-14)
+      return false;
+    double I[3][3];
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c)
+      {
+        int ra = (c + 1) % 3, rb = (c + 2) % 3, ca = (r + 1) % 3, cb = (r + 2) % 3;
+        I[r][c] = (S[ra][ca] * S[rb][cb] - S[ra][cb] * S[rb][ca]) / det;
+      }
+    V row[2];
+    for (int q = 0; q < 2; ++q)
+    {
+      double a[3] = {0, 0, 0};
+      for (int c = 0; c < 3; ++c)
+        for (int k = 0; k < 3; ++k)
+          a[c] += B[q][k] * I[k][c];
+      row[q] = v3((float)a[0], (float)a[1], (float)a[2]);
+    }
+    // Rows of a rotation (scale 1 at the head's depth): reject fits far from that.
+    float l0 = len(row[0]), l1 = len(row[1]);
+    if (l0 < 0.6f || l0 > 1.6f || l1 < 0.6f || l1 > 1.6f)
+      return false;
+    r1 = row[0] * (1 / l0), r2 = norm(perp(row[1], r1)), r3 = cross(r1, r2);
+  }
+  Q inCamera = fromColumns(v3(r1.x, r2.x, r3.x), v3(r1.y, r2.y, r3.y), v3(r1.z, r2.z, r3.z));
+  g = qnorm(fromColumns(vx, vy, vz) * inCamera);
+  conf = sw / 5;
+  return true;
 }
 
 void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cfg, Solved &out)
@@ -651,32 +755,27 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
   for (int b = 0; b < RIG_BONE_COUNT; ++b)
     out.g[b] = QI, out.conf[b] = 0;
   Frames f = torsoFrames(o);
-  out.hips = j[JointType_SpineBase];
   out.g[RigBone_Hips] = f.hips;
   out.g[RigBone_Spine] = slerp(f.hips, f.chest, 1.0f / 3);
   out.g[RigBone_Chest] = slerp(f.hips, f.chest, 2.0f / 3);
   out.g[RigBone_UpperChest] = f.chest;
+  // The hips: where SpineBase is seen, and where SpineShoulder puts them through the spine; weighted by how sure each
+  // is (hips hidden behind a desk are a guess, the shoulders are not).
+  V up = rot(out.g[RigBone_Hips], fromRV(sk.offset[RigBone_Spine])) + rot(out.g[RigBone_Spine], fromRV(sk.offset[RigBone_Chest])) +
+         rot(out.g[RigBone_Chest], fromRV(sk.offset[RigBone_UpperChest])) + rot(out.g[RigBone_UpperChest], fromRV(sk.offset[RigBone_Neck]));
+  float wb = c[JointType_SpineBase] * c[JointType_SpineBase], ws = c[JointType_SpineShoulder] * c[JointType_SpineShoulder];
+  out.hips = wb + ws > 0 ? (j[JointType_SpineBase] * wb + (j[JointType_SpineShoulder] - up) * ws) * (1 / (wb + ws))
+                         : j[JointType_SpineBase];
   for (int b = RigBone_Hips; b <= RigBone_UpperChest; ++b)
     out.conf[b] = f.torsoConf;
 
-  // Head: ears (or eyes) give left-right, the nose forward; else the neck line.
-  V ex = v3(1, 0, 0);
+  // Head: from where the face keypoints are in the image (their depth is too rough at this size), else the neck line.
   Q head = swingFrom(f.chest, v3(0, 1, 0), j[JointType_Head] - j[JointType_Neck]);
   float headConf = std::min(c[JointType_Head], c[JointType_Neck]) * 0.5f;
-  float cEars = std::min(std::min(o.ck[K_LEAR], o.ck[K_REAR]), o.ck[K_NOSE]);
-  float cEyes = std::min(std::min(o.ck[K_LEYE], o.ck[K_REYE]), o.ck[K_NOSE]);
-  if (cEars >= 0.3f)
-  {
-    head = frameRot(ex, v3(0, -std::sin(NOSE_BELOW_EARS), std::cos(NOSE_BELOW_EARS)), o.k[K_LEAR] - o.k[K_REAR],
-                    o.k[K_NOSE] - (o.k[K_LEAR] + o.k[K_REAR]) * 0.5f);
-    headConf = cEars;
-  }
-  else if (cEyes >= 0.3f)
-  {
-    head = frameRot(ex, v3(0, -std::sin(NOSE_BELOW_EYES), std::cos(NOSE_BELOW_EYES)), o.k[K_LEYE] - o.k[K_REYE],
-                    o.k[K_NOSE] - (o.k[K_LEYE] + o.k[K_REYE]) * 0.5f);
-    headConf = cEyes;
-  }
+  Q face;
+  float faceConf;
+  if (faceFrame(o, face, faceConf))
+    head = face, headConf = faceConf;
   // Neck and head share the turn relative to the chest; each joint is limited.
   Q rel = limitSwingTwist(conj(f.chest) * head, v3(0, 1, 0), 100 * DEG, 100 * DEG);
   Q half = slerp(QI, rel, 0.5f);
@@ -707,7 +806,7 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
     out.g[RigBone_LeftUpperArm + o4] = upper;
     out.conf[RigBone_LeftUpperArm + o4] = std::min(c[JointType_ShoulderLeft + o4], c[JointType_ElbowLeft + o4]);
     // Elbow: a hinge, 0..150 degrees, no hyperextension; then the forearm's twist (pronation) from the hand.
-    Q fore = hingeChild(upper, ax, fwd, W - E, 0, 150 * DEG);
+    Q fore = hingeChild(upper, ax, fwd, W - E, 0, 150 * DEG, 15 * DEG);
     if (haveHand && handConf > 0.2f)
     {
       // The twist part (about the forearm) of the hand's rotation relative to the untwisted forearm.
@@ -744,13 +843,14 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
         Q q = parent;
         if (w > 0)
         {
-          if (g == 0)
+          // The thumb's joints and the knuckles swing; the other finger joints are hinges.
+          if (g == 0 || fi == 0)
           {
             Q sw = swingFrom(parent, a, p);
-            q = parent * limitSwingTwist(conj(parent) * sw, a, (fi ? 90 : 70) * DEG, 0);
+            q = parent * limitSwingTwist(conj(parent) * sw, a, (fi ? 90 : 80) * DEG, 0);
           }
           else
-            q = hingeChild(parent, a, v3(0, -1, 0), p, -10 * DEG, (g == 1 ? 110 : 90) * DEG);
+            q = hingeChild(parent, a, v3(0, -1, 0), p, -10 * DEG, (g == 1 ? 110 : 90) * DEG, 10 * DEG);
           q = parent * slerp(QI, conj(parent) * q, w);
         }
         out.g[fingerBone(s, fi, g)] = q;
@@ -769,7 +869,7 @@ void solveFrame(const Obs &o, const RigSkeleton &sk, const RigSolver::Config &cf
     float toesConf = haveFoot ? footConf : std::min(c[JointType_FootLeft + o4], c[JointType_AnkleLeft + o4]);
     float legConf = std::min(std::min(c[JointType_HipLeft + o4], c[JointType_KneeLeft + o4]), c[JointType_AnkleLeft + o4]);
     Q thigh = limbUpper(down, back, K - H, A - K, f.hips, toes * -1, clampf((toesConf - 0.2f) / 0.3f, 0, 1));
-    Q shin = hingeChild(thigh, down, back, A - K, 0, 155 * DEG);
+    Q shin = hingeChild(thigh, down, back, A - K, 0, 155 * DEG, 10 * DEG);
     Q footG = shin;
     if (haveFoot)
       footG = foot;
@@ -840,7 +940,7 @@ void legIk(const RigSkeleton &sk, RigPose &p, int s, V target)
     float ca = clampf((L1 * L1 + dl * dl - L2 * L2) / (2 * L1 * dl), -1, 1);
     V knee = H + dn * (L1 * ca) + pole * (L1 * std::sqrt(1 - ca * ca));
     Q gt = fromTo(rot(g[t], v3(0, -1, 0)), norm(knee - H)) * g[t];
-    Q gs = hingeChild(gt, v3(0, -1, 0), v3(0, 0, -1), H + dn * dl - knee, 0, 155 * DEG);
+    Q gs = hingeChild(gt, v3(0, -1, 0), v3(0, 0, -1), H + dn * dl - knee, 0, 155 * DEG, 10 * DEG);
     p.rotation[t] = toV4(qnorm(conj(g[RigBone_Hips]) * gt));
     p.rotation[sh] = toV4(qnorm(conj(gt) * gs));
     p.rotation[ft] = toV4(qnorm(conj(gs) * g[ft]));
@@ -1115,6 +1215,8 @@ bool RigSolver::solve(const Body &body, const Vector4 &floorClipPlane, float dt,
   toLocal(s, pose);
   pose.valid = true;
   pose.trackingId = body.trackingId;
+  pose.sensorRotation = toV4(fromColumns(o.camX, o.camY, o.camZ));
+  pose.sensor = toRV(o.camO);
   if (m.config.filter)
   {
     for (int b = 0; b < RIG_BONE_COUNT; ++b)
@@ -1134,6 +1236,7 @@ bool RigSolver::solve(const Body &body, const Vector4 &floorClipPlane, float dt,
     m.floorY += (est - m.floorY) * a;
     m.haveFloorY = true;
     pose.hips.y -= m.floorY;
+    pose.sensor.y -= m.floorY;
     for (int b = 0; b < RIG_BONE_COUNT; ++b)
       heads[b].y -= m.floorY;
   }
@@ -1287,6 +1390,8 @@ void RigSolver::solveTake(const std::vector<Body> &frames, const std::vector<Vec
   for (size_t i = 0; i < n; ++i)
   {
     poses[i].hips.y -= dy;
+    poses[i].sensor = toRV(obs[i].camO - v3(0, dy, 0));
+    poses[i].sensorRotation = toV4(fromColumns(obs[i].camX, obs[i].camY, obs[i].camZ));
     for (int b = 0; b < RIG_BONE_COUNT; ++b)
       heads[i * RIG_BONE_COUNT + b].y -= dy;
   }
@@ -1503,7 +1608,18 @@ bool writeRigJson(const std::string &path, const RigSkeleton &skeleton, const st
     o << ", " << F::num(b, skeleton.tail[i].y);
     o << ", " << F::num(b, skeleton.tail[i].z) << ']';
   }
-  o << "]},\n  \"frames\": [\n";
+  o << "]},\n";
+  if (!poses.empty())
+  {
+    const RigPose &p = poses[0];
+    o << "  \"sensor\": {\"position\": [" << F::num(b, p.sensor.x);
+    o << ", " << F::num(b, p.sensor.y);
+    o << ", " << F::num(b, p.sensor.z) << "], \"rotation\": [" << F::num(b, p.sensorRotation.x);
+    o << ", " << F::num(b, p.sensorRotation.y);
+    o << ", " << F::num(b, p.sensorRotation.z);
+    o << ", " << F::num(b, p.sensorRotation.w) << "]},\n";
+  }
+  o << "  \"frames\": [\n";
   for (size_t i = 0; i < poses.size(); ++i)
   {
     const RigPose &p = poses[i];

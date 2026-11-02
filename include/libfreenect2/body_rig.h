@@ -115,6 +115,8 @@ struct RigPose
   Vector4 rotation[RIG_BONE_COUNT];    ///< Local rotations, quaternions (x, y, z, w); identity = rest pose.
   float confidence[RIG_BONE_COUNT];    ///< 0..1, how well the bone was seen (0: held at rest or interpolated).
   bool footContact[2];                 ///< Left, right foot planted on the floor (and locked).
+  RigVector sensor;                    ///< The Kinect's position in rig space.
+  Vector4 sensorRotation;              ///< The Kinect's camera space axes in rig space (camera -> rig rotation).
 };
 
 /** Forward kinematics: rig-space positions of the bone heads and global rotations (either may be 0). */

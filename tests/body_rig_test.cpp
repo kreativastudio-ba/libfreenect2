@@ -227,13 +227,14 @@ Body bodyOf(const RigSkeleton &sk, const RigPose &p, const Inv &inv)
     b.joints[j].type = j;
   }
   (void)c;
+  // Face keypoints on the head (the solver's face model, around the Head joint).
   Q gh = fromV4(g4[RigBone_Head]);
-  V hh = fromRV(heads[RigBone_Head]);
-  V earL = hh + rot(gh, v3(0.08f, 0.07f, -0.01f)), earR = hh + rot(gh, v3(-0.08f, 0.07f, -0.01f));
-  V nose = (earL + earR) * 0.5f + rot(gh, v3(0, -std::sin(22 * DEG), std::cos(22 * DEG)) * 0.13f);
-  V eyeL = nose + rot(gh, v3(0.03f, 0.04f, -0.02f)), eyeR = nose + rot(gh, v3(-0.03f, 0.04f, -0.02f));
+  V hj = fromRV(joints[JointType_Head]);
+  const float face[5][3] = {{0, -0.086f, 0.108f}, {0.0285f, -0.045f, 0.087f}, {-0.0285f, -0.045f, 0.087f},
+                            {0.092f, -0.036f, -0.018f}, {-0.092f, -0.036f, -0.018f}};
   V kp[BODY_KEYPOINT_COUNT];
-  kp[0] = nose, kp[1] = eyeL, kp[2] = eyeR, kp[3] = earL, kp[4] = earR;
+  for (int k = 0; k < 5; ++k)
+    kp[k] = hj + rot(gh, v3(face[k][0], face[k][1], face[k][2]));
   const int fromJoint[12] = {JointType_ShoulderLeft, JointType_ShoulderRight, JointType_ElbowLeft, JointType_ElbowRight,
                              JointType_WristLeft, JointType_WristRight, JointType_HipLeft, JointType_HipRight,
                              JointType_KneeLeft, JointType_KneeRight, JointType_AnkleLeft, JointType_AnkleRight};
@@ -352,6 +353,8 @@ void limits()
   RigPose p = randomPose(gt.offset[RigBone_Hips].y);
   // Nearly straight limbs bent the wrong way (noise, 12 degrees) come back straight: the left elbow backwards, the
   // right knee forwards. The right elbow bent 170 degrees is held at 150.
+  // (Untwisted upper limbs: a nearly straight limb's plane comes from its parent.)
+  p.rotation[RigBone_LeftUpperArm] = p.rotation[RigBone_RightUpperLeg] = p.rotation[RigBone_RightFoot] = toV4(QI);
   p.rotation[RigBone_LeftLowerArm] = toV4(axisAngle(v3(0, 1, 0), 12 * DEG));
   p.rotation[RigBone_RightLowerLeg] = toV4(axisAngle(v3(1, 0, 0), -12 * DEG));
   p.rotation[RigBone_RightLowerArm] = toV4(axisAngle(v3(0, 1, 0), 170 * DEG));
@@ -365,7 +368,7 @@ void limits()
   CHECK(fa.x > 0.999f, "elbow hyperextended: forearm direction %.3f %.3f %.3f", fa.x, fa.y, fa.z);
   CHECK(sh.y < -0.999f, "knee hyperextended: shin direction %.3f %.3f %.3f", sh.x, sh.y, sh.z);
   CHECK(std::fabs(std::acos(-fr.x) / DEG - 150) < 1, "elbow not held at 150 degrees: %.1f", std::acos(-fr.x) / DEG);
-  // Forward bends within the range are kept, and every elbow / knee of random poses bends only one way.
+  // Every elbow / knee of random poses bends only one way, at most 15 / 10 degrees out of its plane.
   for (int i = 0; i < 200; ++i)
   {
     RigPose q = randomPose(gt.offset[RigBone_Hips].y);
@@ -382,8 +385,8 @@ void limits()
       float sx = s ? -1.0f : 1.0f;
       V f = rot(fromV4(out.rotation[RigBone_LeftLowerArm + 4 * s]), v3(sx, 0, 0));
       V l = rot(fromV4(out.rotation[RigBone_LeftLowerLeg + 4 * s]), v3(0, -1, 0));
-      CHECK(f.z > -1e-3f && std::fabs(f.y) < 1e-3f, "elbow outside its hinge: %.3f %.3f %.3f", f.x, f.y, f.z);
-      CHECK(l.z < 1e-3f && std::fabs(l.x) < 1e-3f, "knee outside its hinge: %.3f %.3f %.3f", l.x, l.y, l.z);
+      CHECK(f.z > -1e-3f && std::fabs(f.y) < std::sin(15 * DEG) + 1e-3f, "elbow outside its hinge: %.3f %.3f %.3f", f.x, f.y, f.z);
+      CHECK(l.z < 1e-3f && std::fabs(l.x) < std::sin(10 * DEG) + 1e-3f, "knee outside its hinge: %.3f %.3f %.3f", l.x, l.y, l.z);
     }
   }
 }
@@ -639,7 +642,7 @@ int synthAccuracy(const char *path)
 {
   std::ifstream f(path);
   std::string line;
-  Stat all, limbs, torso, hands, bone[4], twist, head, foot;
+  Stat all, limbs, torso, hands, bone[4], twist, head, foot, perJoint[JointType_Count];
   const char *boneNames[4] = {"upper arms", "forearms", "thighs", "shins"};
   const int bonePairs[4][2] = {{JointType_ShoulderLeft, JointType_ElbowLeft}, {JointType_ElbowLeft, JointType_WristLeft},
                                {JointType_HipLeft, JointType_KneeLeft}, {JointType_KneeLeft, JointType_AnkleLeft}};
@@ -695,10 +698,14 @@ int synthAccuracy(const char *path)
     rigJointPositions(sk, poses[0], j);
     rigForwardKinematics(sk, poses[0], heads, g);
     V shift = gt[JointType_SpineBase] - fromRV(j[JointType_SpineBase]);
+    // The tracker's Foot is between the toe keypoints (the synthetic set's is the ball of the foot).
+    gt[JointType_FootLeft] = (gt[25 + 17] + gt[25 + 18]) * 0.5f;
+    gt[JointType_FootRight] = (gt[25 + 20] + gt[25 + 21]) * 0.5f;
     for (int k = 0; k < JointType_Count; ++k)
     {
       float e = len(fromRV(j[k]) + shift - gt[k]);
       all.add(e);
+      perJoint[k].add(e);
       bool t = k == JointType_SpineBase || k == JointType_SpineMid || k == JointType_SpineShoulder || k == JointType_Neck ||
                k == JointType_Head;
       (t ? torso : limbs).add(e);
@@ -732,22 +739,30 @@ int synthAccuracy(const char *path)
       V sole = (k[17 + 3 * s] + k[18 + 3 * s]) * 0.5f - k[19 + 3 * s];
       foot.add(angleDeg(sole, rot(fromV4(g[RigBone_LeftFoot + o]), v3(0, 0, 1))));
     }
-    // Head: forward (nose from the ears' middle) against the solved head's.
+    // Head: the ground truth's head frame (y along Neck -> Head, x towards the left ear) against the solved head's.
     const V *k = gt + 25;
-    V fwd = k[0] - (k[3] + k[4]) * 0.5f;
-    V hs = rot(fromV4(g[RigBone_Head]), v3(0, -std::sin(22 * DEG), std::cos(22 * DEG)));
-    head.add(angleDeg(fwd, hs));
+    V y = norm(gt[JointType_Head] - gt[JointType_Neck]);
+    V x = norm((k[3] - k[4]) - y * dot(k[3] - k[4], y));
+    Q gq = fromV4(g[RigBone_Head]);
+    head.add(std::max(angleDeg(rot(gq, v3(0, 1, 0)), y), angleDeg(rot(gq, v3(1, 0, 0)), x)));
   }
   printf("synthetic ground truth: %d people; solved rig (forward kinematics) vs ground truth, hips aligned\n", people);
   all.print("25 joints", "mm", 1000);
   torso.print("spine, neck, head joints", "mm", 1000);
   limbs.print("limb joints", "mm", 1000);
   hands.print("hand keypoints (from the wrist)", "mm", 1000);
+  const char *names[JointType_Count] = {"SpineBase", "SpineMid", "Neck", "Head", "ShoulderLeft", "ElbowLeft", "WristLeft",
+    "HandLeft", "ShoulderRight", "ElbowRight", "WristRight", "HandRight", "HipLeft", "KneeLeft", "AnkleLeft", "FootLeft",
+    "HipRight", "KneeRight", "AnkleRight", "FootRight", "SpineShoulder", "HandTipLeft", "ThumbLeft", "HandTipRight",
+    "ThumbRight"};
+  if (getenv("PER_JOINT"))
+    for (int k = 0; k < JointType_Count; ++k)
+      perJoint[k].print(names[k], "mm", 1000);
   for (int k = 0; k < 4; ++k)
     bone[k].print((std::string(boneNames[k]) + " direction").c_str(), "deg", 1);
   twist.print("hand across axis (forearm twist)", "deg", 1);
   foot.print("foot direction (heel -> toes)", "deg", 1);
-  head.print("head forward (ears -> nose)", "deg", 1);
+  head.print("head orientation (worst axis)", "deg", 1);
   return people ? 0 : 1;
 }
 
