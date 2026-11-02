@@ -1,4 +1,36 @@
-# libfreenect2
+# libfreenect2 (kreativa fork)
+
+A maintained fork of [OpenKinect/libfreenect2](https://github.com/OpenKinect/libfreenect2), the open-source
+driver for the Kinect v2. Upstream has been quiet since 2020; this fork brings it up to date and adds what
+the Kinect for Windows SDK used to give you. All credit for the original driver goes to the OpenKinect team.
+
+> **Platform status: developed and tested on Linux only** (Fedora-based Nobara, x86_64, NVIDIA RTX GPU,
+> AMD USB 3 controller). **Windows and macOS are untested** in this fork: the upstream build paths are
+> still there, but none of the changes below have been built or run on them, and some features are
+> Linux-only (the webcam example). Reports and fixes for other platforms are welcome.
+
+What this fork adds on top of upstream:
+
+* **Builds cleanly on current toolchains**: CMake 4, GCC 16 and Clang without warnings, std::thread by default.
+* **CUDA without the CUDA toolkit**: `CudaRtcPacketPipeline` (`cudartc` in Protonect) compiles its kernels at
+  runtime with NVRTC (~0.7 ms per depth frame on an RTX 3060).
+* **Dense colour-aligned depth**: `Registration::colorDepth()` (depth for every 1920x1080 colour pixel, crisp edges).
+* **Raw colour**: `OpenGLJpegPacketPipeline` hands out the camera's own JPEGs for recording.
+* **Record and replay**: record a session to a `.lf2r` file, replay it through any pipeline as if a Kinect were
+  connected, or read it frame by frame (`include/libfreenect2/recording.h`).
+* **Kinect as a webcam** on Linux via v4l2loopback (`examples/kinect_webcam`).
+* **Body tracking** (optional `freenect2_body` library): person segmentation (body index), floor plane, up to 6
+  people with stable IDs, the Kinect SDK's 25 joints with tracking states, hand states and 21 points per
+  hand, from a whole-body pose model on the IR image (works in the dark). See [doc/body_tracking.md](doc/body_tracking.md).
+* **Bug fixes** for upstream-reported hangs, leaks, buffer overflows and races (lost wake-ups, close() races,
+  enumeration leaks, depth parser overflow, CUDA/OpenCL table orientation), with regression tests.
+* **Hardware-free tests and CI**: `ctest` replays a real recording through the pipelines; GitHub Actions builds
+  with GCC and Clang on every push.
+
+The rest of this README is upstream's, with the installation notes for this fork's options added.
+
+## Upstream README
+
 
 ## Table of Contents
 
@@ -51,6 +83,8 @@ Virtual machines likely do not work, because USB 3.0 isochronous transfer is qui
 It has been reported to work for up to 5 devices on a high-end PC using multiple separate PCI Express USB3 expansion cards (with NEC controller chip). If you're using Linux, you may have to [increase USBFS memory buffers](https://github.com/OpenKinect/libfreenect2/wiki/Troubleshooting#multiple-kinects-try-increasing-usbfs-buffer-size). Depending on the number of Kinects, you may need to use an even larger buffer size. If you're using an expansion card, make sure it's not plugged into an PCI-E x1 slot. A single lane doesn't have enough bandwidth. x8 or x16 slots usually work.
 
 ### Operating system requirements
+
+This fork is tested on Linux only (see the platform status at the top); the list below is upstream's.
 
 * Windows 7 (buggy), Windows 8, Windows 8.1, and probably Windows 10
 * Debian, Ubuntu 14.04 or newer, probably other Linux distros. Recommend kernel 3.16+ or as new as possible.
