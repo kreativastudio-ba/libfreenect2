@@ -76,6 +76,7 @@ void Body::clear()
   handLeftKeypoints.clear();
   handRightKeypoints.clear();
   faceKeypoints.clear();
+  bodyKeypoints.clear();
 }
 
 BodyJointEstimator::~BodyJointEstimator() {}
@@ -1173,8 +1174,9 @@ bool BodyTrackerImpl::process(const Frame *depth, BodyFrame &frame, Frame *bodyI
     Body &body = frame.bodies[b];
     if (!body.isTracked)
       continue;
-    std::vector<Joint> *lists[3] = {&body.handLeftKeypoints, &body.handRightKeypoints, &body.faceKeypoints};
-    for (int l = -1; l < 3; ++l)
+    std::vector<Joint> *lists[4] = {&body.handLeftKeypoints, &body.handRightKeypoints, &body.faceKeypoints,
+                                    &body.bodyKeypoints};
+    for (int l = -1; l < 4; ++l)
     {
       Joint *j = l < 0 ? body.joints : (lists[l]->empty() ? 0 : &(*lists[l])[0]);
       size_t n = l < 0 ? (size_t)JointType_Count : lists[l]->size();

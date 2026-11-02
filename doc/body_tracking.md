@@ -56,11 +56,12 @@ for (int i = 0; i < BODY_COUNT; ++i)
 - `JointType` (the SDK's 25 joints in the SDK's order), `TrackingState` (NotTracked / Inferred / Tracked),
   `HandState`, `TrackingConfidence`, `FrameEdge`.
 - `Joint`: camera-space position (m), depth-pixel and colour-pixel position, state, confidence.
-  `JointOrientation`: quaternion, the identity for now.
+  `JointOrientation`: absolute quaternion as in the SDK (see step 8 of the joint estimator), identity without it.
 - `Body`: `trackingId` (unique, never reused), `isTracked`, joints, orientations, hand states and confidences, lean,
   clipped edges; the body's segmentation (`boxLeft..boxBottom` in depth pixels, `pixelCount`, `centroid`, `height`
   above the floor); extended keypoints `handLeftKeypoints`, `handRightKeypoints` (21 each when present) and
-  `faceKeypoints`.
+  `faceKeypoints`, and `bodyKeypoints` (COCO-WholeBody 0..22: nose, eyes, ears, the body keypoints, big and small toes,
+  heels; with their own depth, not fitted).
 - `BodyFrame`: `bodies[6]` (slot i = body index value i), `floorClipPlane` (a, b, c, w: unit up normal and the
   sensor's height in m; all zero while no floor is known), depth timestamp and sequence.
 - Body index: 512x424, 1 byte per pixel, `BODY_INDEX_NONE` (255) or the slot 0..5, aligned with the depth and IR
@@ -153,6 +154,9 @@ association 15 %, point cloud 15 %, background 5 %; the floor RANSAC runs every 
   format (kinect-resolve `KinectRecorder.cs`, `WriteSkeleton`): 25 joints `[x, y, z, px, py, tracking]` with colour
   pixels, hand states; `-hands` / `-face` add `handLeft21`, `handRight21`, `face68`. `-overlay` writes PPMs of the IR
   image (true view) with the skeletons. Prints timings.
+- `kinect_mocap <recording | -live | frames/> <out.bvh | out.json> [...]`: motion capture for animating characters:
+  the tracker and `PoseJointEstimator` over a recording, then `RigSolver` (`include/libfreenect2/body_rig.h`) solves
+  a humanoid rig and writes BVH (generic or Mixamo bone names) and/or rig JSON. See [mocap.md](mocap.md).
 - Record test sessions with `kinect_record <file> [seconds] [depth packets] [colour packets]`; recordings are about
   3 MB per depth frame, so keep them out of git.
 - `ctest`: `body_synthetic` (the scene above, run twice: results must be identical) and `body_replay` (the tracker

@@ -128,3 +128,8 @@ SET(HAVE_BodyPose "yes (RTMW-${BODY_POSE_MODEL_SIZE})" PARENT_SCOPE)
 ADD_EXECUTABLE(kinect_skeleton ${MY_DIR}/tools/kinect_skeleton.cpp)
 TARGET_LINK_LIBRARIES(kinect_skeleton freenect2_body freenect2)
 INSTALL(TARGETS kinect_skeleton DESTINATION bin)
+
+# Motion capture: track a recording (or the live device) and write a BVH / rig JSON (body_rig.h).
+ADD_EXECUTABLE(kinect_mocap ${MY_DIR}/tools/kinect_mocap.cpp)
+TARGET_LINK_LIBRARIES(kinect_mocap freenect2_body freenect2)
+INSTALL(TARGETS kinect_mocap DESTINATION bin)

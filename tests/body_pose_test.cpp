@@ -133,7 +133,8 @@ static void testPlacement()
   CHECK(std::fabs(sk.boneLength(Skeleton::UpperArm) - 0.2862f) < 0.01f, "upper arm learned %.3f", sk.boneLength(Skeleton::UpperArm));
   CHECK(body.handLeftState == HandState_Open && body.handRightState == HandState_Open, "hands not open: %d %d",
         body.handLeftState, body.handRightState);
-  CHECK(body.handLeftKeypoints.size() == 21 && body.faceKeypoints.empty(), "extended keypoint counts");
+  CHECK(body.handLeftKeypoints.size() == 21 && body.faceKeypoints.empty() && body.bodyKeypoints.size() == 23,
+        "extended keypoint counts");
   // Upright, facing the sensor: the spine's orientation is the identity.
   Vector4 q = body.jointOrientations[JointType_SpineMid].orientation;
   CHECK(std::fabs(std::fabs(q.w) - 1) < 0.02f, "SpineMid orientation (%.3f %.3f %.3f %.3f)", q.x, q.y, q.z, q.w);
