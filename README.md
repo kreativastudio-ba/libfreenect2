@@ -22,6 +22,10 @@ What this fork adds on top of upstream:
 * **Body tracking** (optional `freenect2_body` library): person segmentation (body index), floor plane, up to 6
   people with stable IDs, the Kinect SDK's 25 joints with tracking states, hand states and 21 points per
   hand, from a whole-body pose model on the IR image (works in the dark). See [doc/body_tracking.md](doc/body_tracking.md).
+* **Motion capture** for animating characters: a rig solver (52 bones incl. fingers, constant bone lengths,
+  joint limits, foot locking, root motion), offline smoothing, and `kinect_mocap` to export BVH (optionally with
+  Mixamo bone names) or JSON from a recorded session. Single camera: stand 2–4 m away with the whole body in view.
+  See [doc/mocap.md](doc/mocap.md).
 * **Bug fixes** for upstream-reported hangs, leaks, buffer overflows and races (lost wake-ups, close() races,
   enumeration leaks, depth parser overflow, CUDA/OpenCL table orientation), with regression tests.
 * **Hardware-free tests and CI**: `ctest` replays a real recording through the pipelines; GitHub Actions builds
