@@ -8,6 +8,8 @@ motion-capture tool: a humanoid skeleton's bone rotations, for animating 3D char
   with past and future frames, foot locking). `writeBvh()`, `writeRigJson()`.
 - `kinect_mocap`: a recording (or the live Kinect, or a folder of frames) -> BVH and/or rig JSON.
 - `tools/mocap/`: checking a take in Blender (headless), synthetic takes with ground truth, evaluation scripts.
+- `blender/kinect_mocap/`: a Blender extension that imports recordings (with their audio), retargets onto Rigify,
+  Mixamo, VRM or any humanoid, receives live VMC and cleans up curves. See [blender/README.md](../blender/README.md).
 
 ## Recording a good take
 
@@ -119,7 +121,9 @@ not both (double lag): `kinect_mocap --causal` runs the estimator unfiltered.
 
 ## Importing
 
-- **Blender**: File > Import > Motion Capture (.bvh), Scale 0.01 (the file is in centimetres), Forward -Z, Up Y,
+- **Blender**: the **Kinect Mocap extension** ([blender/README.md](../blender/README.md)) imports a Stipple session or
+  `.lf2r` directly (runs `kinect_mocap`, audio in sync) and retargets it onto your character, also live over VMC.
+  Without it: File > Import > Motion Capture (.bvh), Scale 0.01 (the file is in centimetres), Forward -Z, Up Y,
   "Scale FPS" off (30 fps). The armature is the person in a T-pose. To drive a character, retarget (e.g. Rokoko's free
   retargeting add-on, Auto-Rig Pro, or bone constraints); with `--names mixamo` the names already match a Mixamo rig.
   `tools/mocap/blender_check.py` does such an import headless and renders a mannequin.
@@ -201,5 +205,6 @@ Reproduce:
   the hip and shoulder frames (the tracker has no spine points between them); toes are never bent.
 - The forearm twist follows the hand keypoints: when a hand is small, occluded or its keypoints flip, the palm turns
   quickly (one 45 degree step per frame seen in the walk). Unseen bones fade to rest.
-- No retargeting to other proportions is built in: the BVH is the person's own skeleton (use the DCC's retargeting).
+- No retargeting to other proportions in the library: the BVH is the person's own skeleton (use the DCC's
+  retargeting, or the Blender extension's).
 - Fingers are rough beyond about 1.5 m.

@@ -80,3 +80,12 @@ IF(TARGET freenect2_body AND HAVE_BodyPose)
   TARGET_LINK_LIBRARIES(body_pose_test freenect2_body)
   ADD_TEST(NAME body_pose_skeleton COMMAND body_pose_test)
 ENDIF()
+
+# The Blender add-on (blender/kinect_mocap, GPL-3.0-or-later): headless, in scratch Blender user directories.
+# Skipped (77) when Blender is not installed; BLENDER=/path/to/blender picks one.
+FIND_PROGRAM(PYTHON3_EXECUTABLE NAMES python3 python)
+IF(PYTHON3_EXECUTABLE)
+  ADD_TEST(NAME blender_kinect_mocap COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/blender_kinect_mocap.py
+    --work ${CMAKE_CURRENT_BINARY_DIR}/blender_kinect_mocap)
+  SET_TESTS_PROPERTIES(blender_kinect_mocap PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+ENDIF()

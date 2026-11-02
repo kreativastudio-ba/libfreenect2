@@ -26,6 +26,10 @@ What this fork adds on top of upstream:
   joint limits, foot locking, root motion), offline smoothing, and `kinect_mocap` to export BVH (optionally with
   Mixamo bone names) or JSON from a recorded session. Single camera: stand 2–4 m away with the whole body in view.
   See [doc/mocap.md](doc/mocap.md).
+* **Blender extension** (`blender/kinect_mocap/`): import a recording with its audio, retarget onto Rigify, Mixamo,
+  VRM or any humanoid, live VMC from Stipple, curve cleanup. See [blender/README.md](blender/README.md). This folder
+  alone is licensed **GPL-3.0-or-later** (Blender extensions must be; see its `LICENSE`); the rest of the repository
+  keeps the Apache-2.0 / GPL-2.0 dual license.
 * **Bug fixes** for upstream-reported hangs, leaks, buffer overflows and races (lost wake-ups, close() races,
   enumeration leaks, depth parser overflow, CUDA/OpenCL table orientation), with regression tests.
 * **Hardware-free tests and CI**: `ctest` replays a real recording through the pipelines; GitHub Actions builds

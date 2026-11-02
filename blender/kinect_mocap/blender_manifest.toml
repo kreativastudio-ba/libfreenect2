@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "kinect_mocap"
+version = "0.1.0"
+name = "Kinect Mocap"
+tagline = "Kinect v2 motion capture import, retargeting and live VMC"
+maintainer = "kreativa"
+type = "add-on"
+website = "https://github.com/OpenKinect/libfreenect2"
+tags = ["Animation", "Rigging", "Import-Export"]
+
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Run kinect_mocap on recordings, import its output and audio"
+network = "Receive live body data (VMC over UDP)"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "/.git/", "*.zip"]
