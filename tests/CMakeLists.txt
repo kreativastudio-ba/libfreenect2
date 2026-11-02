@@ -65,6 +65,14 @@ IF(TARGET freenect2_body)
   SET_TESTS_PROPERTIES(body_synthetic body_replay PROPERTIES TIMEOUT 300)
 ENDIF()
 
+# The rig solver (body_rig.h): synthetic poses round trip, joint limits, BVH parse-back.
+IF(TARGET freenect2_body)
+  ADD_EXECUTABLE(body_rig_test body_rig_test.cpp)
+  TARGET_LINK_LIBRARIES(body_rig_test freenect2_body)
+  ADD_TEST(NAME body_rig COMMAND body_rig_test)
+  SET_TESTS_PROPERTIES(body_rig PROPERTIES TIMEOUT 120)
+ENDIF()
+
 # The skeleton stage of the pose joint estimator (no network needed).
 IF(TARGET freenect2_body AND HAVE_BodyPose)
   ADD_EXECUTABLE(body_pose_test body_pose_test.cpp ${MY_DIR}/src/body/pose_skeleton.cpp)

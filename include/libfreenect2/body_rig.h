@@ -22,6 +22,7 @@
  *
  * Binary distributions must follow the binary distribution requirements of
  * either License.
+ */
 
 /** @file body_rig.h Motion capture: a humanoid rig (bone rotations of a T-pose skeleton) from tracked bodies.
  * Library freenect2_body. See doc/mocap.md.
