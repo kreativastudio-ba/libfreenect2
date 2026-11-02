@@ -418,7 +418,7 @@ void OneEuro::apply(float p[3], float dt, float mincutoff, float beta, float dcu
   }
 }
 
-Skeleton::Skeleton(): scale_(1), extra_(KP_COUNT - KP_FACE)
+Skeleton::Skeleton(): scale_(1), extra_(KP_COUNT)
 {
   for (int b = 0; b < BONE_COUNT; ++b)
   {
@@ -626,23 +626,32 @@ void Skeleton::update(const Keypoint *kp, float fallbackZ, float dt, bool filter
     (s ? body.handRightState : body.handLeftState) = (HandState)best;
     (s ? body.handRightConfidence : body.handLeftConfidence) = best == st ? conf : TrackingConfidence_Low;
   }
+  // Body and foot keypoints (eyes, ears, heels, toes...) are kept as well, with the depth of the joint they belong to
+  // as the fallback.
+  const Est *bodyRef[BODY_KEYPOINT_COUNT] = {&head, &head, &head, &head, &head, &sh[0], &sh[1], &elbow[0], &elbow[1],
+                                             &wrist[0], &wrist[1], &hip[0], &hip[1], &knee[0], &knee[1], &ankle[0],
+                                             &ankle[1], &foot[0], &foot[0], &foot[0], &foot[1], &foot[1], &foot[1]};
+  body.bodyKeypoints.resize(BODY_KEYPOINT_COUNT);
   body.faceKeypoints.resize(face ? KP_LHAND - KP_FACE : 0);
-  for (int k = face ? KP_FACE : KP_LHAND; k < KP_COUNT; ++k)
+  for (int k = 0; k < KP_COUNT; ++k)
   {
-    bool isFace = k < KP_LHAND;
+    if (k == BODY_KEYPOINT_COUNT && !face)
+      k = KP_LHAND;
+    bool isFace = k >= KP_FACE && k < KP_LHAND, isBody = k < BODY_KEYPOINT_COUNT;
     const Keypoint &q = kp[k];
-    float ref = isFace ? head.p.z - 0.08f : (k < KP_RHAND ? hand[0] : hand[1]).p.z;
+    float ref = isBody ? bodyRef[k]->p.z - (k < KP_LSHOULDER ? 0.08f : 0.0f)
+              : isFace ? head.p.z - 0.08f : (k < KP_RHAND ? hand[0] : hand[1]).p.z;
     float zq = q.z > 0 ? q.z : std::fabs(q.zAny - ref) < 0.15f ? q.zAny : 0;
     float z = zq > 0 ? zq + surfaceToCentre(k) : ref;
     float p[3] = {q.rx * z, q.ry * z, z};
-    OneEuro &f = extra_[k - KP_FACE];
+    OneEuro &f = extra_[k];
     if (filter)
       f.apply(p, dt, 2.0f, 3.0f);
     else
       f.reset();
-    Joint &jt = isFace ? body.faceKeypoints[k - KP_FACE]
+    Joint &jt = isBody ? body.bodyKeypoints[k] : isFace ? body.faceKeypoints[k - KP_FACE]
               : k < KP_RHAND ? body.handLeftKeypoints[k - KP_LHAND] : body.handRightKeypoints[k - KP_RHAND];
-    jt.type = isFace ? k - KP_FACE : k < KP_RHAND ? k - KP_LHAND : k - KP_RHAND;
+    jt.type = isBody ? k : isFace ? k - KP_FACE : k < KP_RHAND ? k - KP_LHAND : k - KP_RHAND;
     jt.position.x = p[0], jt.position.y = p[1], jt.position.z = p[2];
     jt.depthPosition.x = q.u, jt.depthPosition.y = q.v;
     jt.colorPosition.x = jt.colorPosition.y = -1;

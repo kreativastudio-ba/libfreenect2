@@ -62,6 +62,10 @@ class Registration;
 static const int BODY_COUNT = 6;          ///< Body slots; body index values 0..5.
 static const unsigned char BODY_INDEX_NONE = 255; ///< Body index value of a pixel that belongs to no body.
 static const int HAND_KEYPOINT_COUNT = 21; ///< Keypoints per hand (wrist + 4 per finger, COCO-WholeBody / OpenPose order).
+/** Body::bodyKeypoints: COCO-WholeBody keypoints 0..22 (body and feet), in that order: nose, left eye, right eye, left
+ * ear, right ear, shoulders, elbows, wrists, hips, knees, ankles (left then right each), left big toe, left small toe,
+ * left heel, right big toe, right small toe, right heel. */
+static const int BODY_KEYPOINT_COUNT = 23;
 
 struct CameraSpacePoint { float x, y, z; }; ///< Metres, see body.h for the axes.
 struct DepthSpacePoint { float x, y; };     ///< Depth image pixel.
@@ -173,6 +177,9 @@ struct LIBFREENECT2_BODY_EXPORT Body
   std::vector<Joint> handLeftKeypoints;  ///< HAND_KEYPOINT_COUNT when present.
   std::vector<Joint> handRightKeypoints; ///< HAND_KEYPOINT_COUNT when present.
   std::vector<Joint> faceKeypoints;      ///< Estimator-defined layout (e.g. 68 face landmarks).
+  /** BODY_KEYPOINT_COUNT when present: the network's own body and foot keypoints with their depth (not fitted like the
+   * joints), for what the 25 joints leave out: eyes, ears and nose (head orientation), heels and toes (feet). */
+  std::vector<Joint> bodyKeypoints;
 
   Body();
   void clear(); ///< Untracked, all joints NotTracked at the origin.
